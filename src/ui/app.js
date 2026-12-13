@@ -169,12 +169,11 @@ function refreshWorkspace(){
   els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="verify"?"核对指纹 · "+active.name:active.kind==="key-debug"?"密钥诊断 · "+active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
     node("span",p?.host?p.user+"@"+p.host+":"+p.port:(active?.kind==="keygen"?"本机 OpenSSH":"选择一台服务器开始")));
   $("#quick").disabled=!hasShell(active);
-  $("#quick").title=hasShell(active)?"单击即发送至当前终端":active&&!active.kind&&!active.closed?"先登录；若已有 Shell 提示符，点「已登录？」":"先打开 SSH 终端";
-  $("#shell-ready").hidden=!(active?.id&&!active.kind&&!active.closed&&!active.auth);
+  $("#quick").title=hasShell(active)?"单击即发送至当前终端":active&&!active.kind&&!active.closed?"正在等待 SSH 认证，认证成功后自动启用":"请先连接 SSH 终端";
   $("#term-clear").disabled=!active;
   $("#term-copy").disabled=!active?.term.hasSelection();
   $("#term-disconnect").disabled=!active||active.closed;
-  $("#status-meta").textContent=active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?"已断开":"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "LiteSSH / 2.4";
+  $("#status-meta").textContent=active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?(active.failed?"连接失败":"已断开"):"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "LiteSSH / 2.4.1";
   $("#history-open").disabled=!active||!!active.kind;
   $("#forward").disabled=!hasFileTools(active);
   $("#key-debug").disabled=!active?.saved || active.kind==="keygen" || active.kind==="verify";
@@ -261,7 +260,7 @@ async function poll(s){
     if(s.destroyed)return;
     if(bytes.length)s.term.write(s.decoder?s.decoder.decode(bytes,{stream:true}):bytes);
     if(!s.auth&&r.headers.get("X-Lite-Authenticated")==="true"){
-      s.auth=true;addLog(s,r.headers.get("X-Lite-Manual")==="true"?"用户已确认在远端 Shell":"SSH 认证成功");refreshWorkspace();
+      s.auth=true;s.failed=false;addLog(s,"SSH 认证成功");refreshWorkspace();
     }
     const problem=r.headers.get("X-Lite-Problem");
     if(problem && problem!==s.problem){
@@ -270,7 +269,7 @@ async function poll(s){
       addLog(s,desc,true);note(desc+"；可用「密钥诊断」查看详细输出",true);refreshWorkspace();
     }
     if(r.headers.get("X-Lite-Closed")==="true"){
-      s.closed=true;addLog(s,s.auth?"SSH 已断开":!s.kind?"SSH 未建立或已结束":"任务已结束",!s.kind&&!s.auth);s.term.writeln(s.kind==="keygen"?"\r\n[密钥任务已结束，请回管理器检查]":"\r\n[连接已关闭]");refreshWorkspace();return;
+      s.closed=true;if(!s.auth&&!s.kind)s.failed=true;addLog(s,s.auth?"SSH 已断开":!s.kind?"SSH 未建立或已结束":"任务已结束",!s.kind&&!s.auth);s.term.writeln(s.kind==="keygen"?"\r\n[密钥任务已结束，请回管理器检查]":"\r\n[连接已关闭]");refreshWorkspace();return;
     }
     setTimeout(()=>poll(s),s===active?48:260);
   }catch(e){
@@ -693,15 +692,6 @@ $("#batch-close").onclick=()=>disconnectNames([...selected]);
 $("#term-copy").onclick=()=>copyText(active?.term.getSelection());
 $("#term-clear").onclick=()=>{if(active){active.term.clear();active.term.write("\x1b[2J\x1b[H");active.term.focus();note("已清屏，未修改命令历史。");}};
 $("#term-disconnect").onclick=()=>{if(active)requestClose(active);};
-$("#shell-ready").onclick=async()=>{
-  const s=active;if(!s?.id||s.kind||s.closed||s.auth)return;
-  if(!confirm("确认已经登录，并看到远端 Shell 提示符？如果终端还在问密码或主机指纹，请点取消。"))return;
-  try{
-    await api("/api/session/"+s.id+"/confirm-shell",{data:{confirmed:true}});
-    if(!s.auth){s.auth=true;addLog(s,"用户已确认在远端 Shell");}
-    refreshWorkspace();note("已为这个标签解锁快捷命令。");
-  }catch(e){note(e.message,true);}
-};
 function saveUi(next){
   return api("/api/prefs/ui",{data:next}).then(()=>{ui=next;applyUi();});
 }

@@ -37,13 +37,11 @@ struct Session {
     saved: Option<String>,
     encoding: String,
     auth: Arc<Mutex<AuthInfo>>,
-    allow_commands: bool,
 }
 #[derive(Default)]
 struct AuthInfo {
     connected: bool,
     problem: &'static str,
-    manual: bool,
 }
 fn auth_details(log: &str, state: &mut AuthInfo) {
     if log.lines().any(|l| {
@@ -54,6 +52,7 @@ fn auth_details(log: &str, state: &mut AuthInfo) {
         clean.starts_with("Authenticated to ")
             || clean.starts_with("Authentication succeeded (")
             || clean == "Authentication succeeded."
+            || clean == "Entering interactive session."
     }) {
         state.connected = true;
     }
@@ -161,33 +160,37 @@ fn new_session(
         ["-o".to_owned(), format!("ConnectTimeout={}", prefs.timeout)],
     );
     let tracked = forward.is_none() && !verify_only;
-    let log = if tracked {
-        let dir = profiles()?
-            .parent()
-            .ok_or_else(|| err("会话目录不存在"))?
-            .join("runtime-logs");
-        fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("ssh-{}.log", random_id()?));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(&path)?;
+    let probe = if tracked {
+        // A per-session nonce, printed by OpenSSH's fixed local command after authentication.
+        // Never put remote data or user input into this command.
+        let marker = format!("__LITESSH_READY_{}__", random_id()?);
         args.splice(
             0..0,
             [
                 "-o".into(),
-                "LogLevel=DEBUG1".into(),
-                "-E".into(),
-                path.to_str()
-                    .ok_or_else(|| err("日志路径不是 Unicode"))?
-                    .to_owned(),
+                "PermitLocalCommand=yes".into(),
+                "-o".into(),
+                format!("LocalCommand=echo {marker}"),
+                "-o".into(),
+                "EscapeChar=none".into(),
             ],
         );
-        Some(path)
+        let log = runtime_auth_log().ok();
+        if let Some(path) = log.as_ref().and_then(|p| p.to_str()) {
+            args.splice(
+                0..0,
+                [
+                    "-o".into(),
+                    "LogLevel=DEBUG1".into(),
+                    "-E".into(),
+                    path.into(),
+                ],
+            );
+        }
+        Some(AuthProbe {
+            log,
+            marker: marker.into_bytes(),
+        })
     } else {
         None
     };
@@ -285,21 +288,109 @@ fn new_session(
     args.extend(["--".into(), p.host.clone()]);
     cmd.args(args);
     cmd.env("TERM", "xterm-256color");
-    let result = pty_command(cmd, size, saved, prefs.encoding, log.clone());
+    let log = probe.as_ref().and_then(|p| p.log.clone());
+    let result = pty_command(cmd, size, saved, prefs.encoding, probe);
     if result.is_err() {
-        if let Some(p) = log {
-            let _ = fs::remove_file(p);
+        if let Some(log) = log {
+            let _ = fs::remove_file(log);
         }
     }
     result
 }
+struct AuthProbe {
+    log: Option<PathBuf>,
+    marker: Vec<u8>,
+}
+fn runtime_auth_log() -> Res<PathBuf> {
+    let dir = profiles()?
+        .parent()
+        .ok_or_else(|| err("会话目录不存在"))?
+        .join("runtime-logs");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("ssh-{}.log", random_id()?));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&path)?;
+    Ok(path)
+}
 
+#[derive(Default)]
+struct MarkerFilter {
+    marker: Vec<u8>,
+    pending: Vec<u8>,
+    newlines: u8,
+}
+impl MarkerFilter {
+    fn new(marker: Vec<u8>) -> Self {
+        Self {
+            marker,
+            ..Self::default()
+        }
+    }
+    fn take(&mut self, chunk: &[u8]) -> (Vec<u8>, bool) {
+        self.pending.extend_from_slice(chunk);
+        if self.newlines != 0 {
+            while let Some(c) = self.pending.first().copied() {
+                if c == b'\r' && self.newlines > 1 {
+                    self.pending.remove(0);
+                    self.newlines -= 1;
+                    continue;
+                }
+                if c == b'\n' {
+                    self.pending.remove(0);
+                }
+                self.newlines = 0;
+                break;
+            }
+        }
+        if self.marker.is_empty() {
+            return (std::mem::take(&mut self.pending), false);
+        }
+        if let Some(i) = self
+            .pending
+            .windows(self.marker.len())
+            .position(|s| s == self.marker)
+        {
+            let n = self.marker.len();
+            self.pending.drain(i..i + n);
+            self.marker.clear();
+            self.newlines = 3;
+            let mut extra = 0;
+            for &c in &self.pending[i..] {
+                if c == b'\r' && self.newlines > 1 {
+                    self.newlines -= 1;
+                    extra += 1;
+                    continue;
+                }
+                if c == b'\n' {
+                    extra += 1;
+                }
+                self.newlines = 0;
+                break;
+            }
+            self.pending.drain(i..i + extra);
+            return (std::mem::take(&mut self.pending), true);
+        }
+        let max = self.pending.len().min(self.marker.len() - 1);
+        let retain = (1..=max)
+            .rev()
+            .find(|&n| self.pending.ends_with(&self.marker[..n]))
+            .unwrap_or(0);
+        let tail = self.pending.split_off(self.pending.len() - retain);
+        (std::mem::replace(&mut self.pending, tail), false)
+    }
+}
 fn pty_command(
     cmd: CommandBuilder,
     size: PtySize,
     saved: Option<String>,
     encoding: String,
-    log: Option<PathBuf>,
+    probe: Option<AuthProbe>,
 ) -> Res<Arc<Session>> {
     let pair = native_pty_system().openpty(size)?;
     let child = pair.slave.spawn_command(cmd)?;
@@ -312,7 +403,13 @@ fn pty_command(
         closed: false,
     }));
     let auth = Arc::new(Mutex::new(AuthInfo::default()));
-    let allow_commands = log.is_some();
+    let mut marker = MarkerFilter::default();
+    let log = if let Some(probe) = probe {
+        marker = MarkerFilter::new(probe.marker);
+        probe.log
+    } else {
+        None
+    };
     if let Some(log) = log {
         let a = auth.clone();
         let o = out.clone();
@@ -339,20 +436,31 @@ fn pty_command(
         });
     }
     let o = out.clone();
+    let state = auth.clone();
     thread::spawn(move || {
         let mut tmp = [0u8; 8192];
-        while let Ok(n) = reader.read(&mut tmp) {
-            if n == 0 {
-                break;
-            }
+        let push = |data: &[u8]| {
             let mut x = o.lock().unwrap();
-            x.data.extend(&tmp[..n]);
-            x.end += n as u64;
+            x.data.extend(data);
+            x.end += data.len() as u64;
             if x.data.len() > MAX_TERMINAL {
                 let excess = x.data.len() - MAX_TERMINAL;
                 x.data.drain(..excess);
             }
+        };
+        while let Ok(n) = reader.read(&mut tmp) {
+            if n == 0 {
+                break;
+            }
+            let (visible, ready) = marker.take(&tmp[..n]);
+            if ready {
+                let mut status = state.lock().unwrap();
+                status.connected = true;
+                status.problem = "";
+            }
+            push(&visible);
         }
+        push(&marker.pending);
         o.lock().unwrap().closed = true;
     });
     Ok(Arc::new(Session {
@@ -363,7 +471,6 @@ fn pty_command(
         saved,
         encoding,
         auth,
-        allow_commands,
     }))
 }
 fn encode_terminal<'a>(encoding: &str, bytes: &'a [u8]) -> Res<std::borrow::Cow<'a, [u8]>> {
@@ -393,7 +500,7 @@ fn term_output(s: &Session, cursor: u64) -> Http {
     r.extra
         .push(("X-Lite-Authenticated", auth.connected.to_string()));
     r.extra.push(("X-Lite-Problem", auth.problem.into()));
-    r.extra.push(("X-Lite-Manual", auth.manual.to_string()));
+
     r.extra
         .push(("X-Lite-Closed", (x.closed && next == x.end).to_string()));
     r
@@ -821,20 +928,6 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
                 let mut w = sess.input.lock().unwrap();
                 w.write_all(&encode_terminal(&sess.encoding, &b)?)?;
                 w.flush()?;
-                return Ok(ok());
-            }
-            (true, "confirm-shell") => {
-                let a: Value = data(req)?;
-                if a["confirmed"] != true || !sess.allow_commands || sess.out.lock().unwrap().closed
-                {
-                    return Err(err("只有当前仍打开的 SSH 终端可确认启用快捷命令。"));
-                }
-                let mut auth = sess.auth.lock().unwrap();
-                if !auth.connected {
-                    auth.connected = true;
-                    auth.manual = true;
-                    auth.problem = "";
-                }
                 return Ok(ok());
             }
             (true, "command") => {
@@ -1384,5 +1477,34 @@ impl Sftp {
         let mut q = textpath(src)?;
         q.extend(textpath(dst)?);
         self.yes(18, q)
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    #[test]
+    fn strips_random_marker_across_chunks_and_preserves_non_utf8() {
+        let mut m = MarkerFilter::new(b"__READY_123__".to_vec());
+        assert_eq!(m.take(b"normal\xff__REA"), (b"normal\xff".to_vec(), false));
+        assert_eq!(m.take(b"DY_123__\r"), (Vec::new(), true));
+        assert_eq!(m.take(b"\nroot$ "), (b"root$ ".to_vec(), false));
+    }
+    #[test]
+    fn partial_marker_is_not_authentication() {
+        let mut m = MarkerFilter::new(b"__READY_123__".to_vec());
+        assert_eq!(
+            m.take(b"__READY_124__\n"),
+            (b"__READY_124__\n".to_vec(), false)
+        );
+        let mut a = AuthInfo::default();
+        auth_details(
+            "debug1: Remote: Authentication succeeded (x).\nPermission denied",
+            &mut a,
+        );
+        assert!(!a.connected);
+        assert_eq!(a.problem, "auth");
+        auth_details("debug1: Entering interactive session.", &mut a);
+        assert!(a.connected);
     }
 }
