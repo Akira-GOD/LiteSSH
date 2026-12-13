@@ -1,4 +1,4 @@
-# LiteSSH Desktop 2.5.2 验证记录
+# LiteSSH Desktop 2.5.3 验证记录
 
 - Rust 单元测试、格式检查和 Clippy 通过，Linux 与 Windows x64 两种成品已构建。
 - Chromium 界面联调通过：深浅主题切换和刷新后保留、字号设置、分组、右键收藏、多选打开两个真实 SSH 会话、认证状态、连接日志和本地清屏。
@@ -12,3 +12,4 @@
 - Windows x64 GNU 便携测试包随附对应架构的 WebView2Loader.dll。不要把该包中的 EXE 单独用作旧版自动更新资产。
 - 2.5.1：两个 Rust 可执行目标各通过 16 项测试，并通过 Linux Clippy 和 Windows x64 交叉编译。在隔离的真实 OpenSSH 测试中验证 SOCKS5、SOCKS4a、HTTP CONNECT 传输，验证代理不可用不回退直连；在 Chromium 联调密钥连接、用户名密码连接、代理表单和通过代理读取 CPU、内存、磁盘。使用本机 SSH 服务验证应用的本地、远程、动态隧道实际转发数据、就绪标识和停止。没有在 Windows 实机验证 WebView2、代理或自动替换流程。
 - 2.5.2：17 项 Rust 单元测试分别在两个目标通过，覆盖 AES-GCM 密文和目标绑定；Clippy 和 Windows x64 交叉编译通过。Chromium 联调编辑页临时密码和真实本地 SSH，模拟 Windows 密码库验证仅显式保存、连接只提交会话名、编辑不回填及确认清除。深浅色提示、默认取消、Esc、Enter 与窗口关闭回调通过 Chromium 测试。Windows CNG 加密保存与读取未在 Windows 实机验证。
+- 2.5.3：Chromium 检查短表单、默认收起高级设置、短窗口保留底部操作、旧路径登记到密钥管理器后连接真实本地 SSH，以及压缩后的密码交互：取消勾选项、只在保存时写入模拟密码库。Windows 原生窗口与真实密码库仍未在 Windows 实机验证。

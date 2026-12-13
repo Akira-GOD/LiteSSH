@@ -207,48 +207,95 @@ function connectWithPassword(p, entered=""){
     }
   });
 }
-function profilePasswordFields(form){
-  const enabled=form.elements.auth.value==="password" && (!form.elements.jump.value.trim()||!!form.elements.proxy_kind.value);
+const profileForm=$("#profile-form"), profileDialog=$("#profile-dialog"), advanced=$("#profile-advanced");
+let oldProfileKey="", profileSaving=false;
+function profileAuthentication() {
+  const form=profileForm;
+  const auth=form.elements.auth.value;
+  const key=auth==="key";
+  const usesJump=!!form.elements.jump.value.trim()&&!form.elements.proxy_kind.value;
+  const password=auth==="password"&&!usesJump;
   const saved=!!profiles.find(p=>p.name===editing)?.password_saved;
-  $("#profile-password-fields").hidden=!enabled;
-  form.elements.edit_password.disabled=!enabled;
-  if(!enabled)form.elements.edit_password.value="";
-  form.elements.password_save.disabled=!enabled||!passwordVault;
-  $("#profile-password-remember").hidden=!passwordVault;
-  $("#profile-password-remove").hidden=!saved;
-  $("#profile-password-state").textContent=saved
-    ?"已加密保存，不显示原文。留空保留；修改主机、用户名、端口或代理后需重新输入。"
-    :passwordVault?"不勾选则仅用于本次连接。首次连接请先核对主机指纹。":"密码只用于本次连接，本地保存需使用 Windows 版。";
+  $("#profile-key-fields").hidden=!key;
+  form.elements.keyref.disabled=!key;
+  form.elements.keyref.required=key;
+  $("#profile-password-fields").hidden=auth!=="password";
+  form.elements.edit_password.disabled=!password;
+  if(!password)form.elements.edit_password.value="";
+  $("#profile-password-remove").hidden=!saved||!password;
+  $("#profile-password-state").textContent=usesJump
+    ?"走 SSH 跳板时请在终端输入密码，或改用密钥。"
+    :saved?"已加密保存，留空保留；改主机或代理后需重填。"
+    :passwordVault?"点保存后自动加密保存。首次连接请先核对主机指纹。":"此平台不保存密码；点「保存并连接」仅使用一次。";
 }
-const profilePasswordForm=$("#profile-form");
-profilePasswordForm.elements.auth.addEventListener("change",()=>profilePasswordFields(profilePasswordForm));
-profilePasswordForm.elements.jump.addEventListener("input",()=>profilePasswordFields(profilePasswordForm));
-profilePasswordForm.elements.proxy_kind.addEventListener("change",()=>profilePasswordFields(profilePasswordForm));
-$("#profile-dialog").addEventListener("close",()=>{profilePasswordForm.elements.edit_password.value="";});
+function profileAdvancedSummary(){
+  const f=profileForm.elements;
+  const parts=[];
+  if(f.proxy_kind.value)parts.push(f.proxy_kind.selectedOptions[0].textContent);
+  else if(f.jump.value.trim())parts.push("已设跳板机");
+  if(f.group.value.trim())parts.push(f.group.value.trim());
+  if(f.encoding.value!=="utf-8")parts.push(f.encoding.value.toUpperCase());
+  $("#profile-advanced-summary").textContent=parts.join(" · ")||"代理、跳板机、终端参数";
+}
+async function refreshProfileKeys(){
+  const ref=profileForm.elements.keyref;
+  const previous=ref.value||oldProfileKey;
+  const state=$("#profile-key-state");
+  try{
+    const ready=(await api("/api/keys")).filter(k=>k.ready);
+    ref.replaceChildren(new Option(ready.length?"请选择密钥":"暂无已登记的密钥",""),...ready.map(k=>new Option(k.name,k.path)));
+    if(ready.some(k=>k.path===previous))ref.value=previous;
+    state.textContent=oldProfileKey&&!ready.some(k=>k.path===oldProfileKey)
+      ?"原私钥未在管理器登记。可点「密钥管理器」登记后再选。"
+      :ready.length?"这里只显示密钥管理器中已就绪的密钥。":"先在「密钥管理器」导入或登记，再回来选择。";
+  }catch(error){ref.replaceChildren(new Option("无法读取密钥",""));state.textContent=error.message;}
+}
+profileForm.elements.auth.addEventListener("change",profileAuthentication);
+for(const key of ["jump","proxy_kind","group","encoding"]){
+  profileForm.elements[key].addEventListener("input",()=>{profileAuthentication();profileAdvancedSummary();});
+}
+profileForm.addEventListener("invalid",event=>{if(advanced.contains(event.target))advanced.open=true;},true);
+for(const button of profileForm.querySelectorAll("[data-profile-close]")){
+  button.onclick=()=>{if(!profileSaving)profileDialog.close();};
+}
+profileDialog.addEventListener("cancel",event=>{if(profileSaving)event.preventDefault();});
+profileDialog.addEventListener("close",()=>{profileForm.elements.edit_password.value="";});
+$("#profile-keys-manage").onclick=()=>{
+  const add=$("#key-add");
+  add.reset();
+  if(oldProfileKey&&!Array.from(profileForm.elements.keyref.options).some(o=>o.value===oldProfileKey)){
+    add.elements.path.value=oldProfileKey;
+    add.elements.name.value=(profileForm.elements.name.value.trim()+" 私钥").trim();
+  }
+  $("#keys-open").click();
+};
+$("#keys-dialog").addEventListener("close",()=>{if(profileDialog.open)refreshProfileKeys();});
 $("#profile-password-remove").onclick=async()=>{
   const name=editing;
   if(!name||!await showAppPrompt({title:"移除已保存的密码？",description:"下次使用密码连接时，需要重新输入。",accept:"移除密码",danger:true}))return;
   try{
     await api("/api/password/remove",{data:{name}});
     const row=profiles.find(p=>p.name===name);if(row)row.password_saved=false;
-    profilePasswordForm.elements.password_save.checked=false;
-    profilePasswordFields(profilePasswordForm);
+    profileAuthentication();
   }catch(ex){$("#profile-error").textContent=ex.message;}
 };
 async function openProfile(p){
   if(p && tabs.some(s=>s.saved===p.name)){note("请先关闭此连接的所有标签，再修改或删除连接。",true);return;}
+  if(profileDialog.open)return;
   editing=p?.name||null;
-  const form=$("#profile-form");
-  form.reset();$("#profile-title").textContent=p?"编辑连接":"新建连接";
+  oldProfileKey=p?.key||"";
+  const form=profileForm;
+  form.reset();advanced.open=false;form.elements.keyref.replaceChildren(new Option("正在读取…",""));
+  $("#profile-title").textContent=p?"编辑连接":"新建连接";
   $("#profile-error").textContent="";
   form.elements.name.readOnly=!!p;
   form.querySelector(".delete-profile")?.remove();
   if(p){
     for(const k of ["group","auth","encoding","timeout"])form.elements[k].value=prefs(p.name)[k];
-    for(const name of ["name","user","host","port","key","jump","keep"])form.elements[name].value=p[name];
+    for(const k of ["name","user","host","port","jump","keep"])form.elements[k].value=p[k];
     const del=btn("删除连接",async()=>{
-      if(!await showAppPrompt({title:"删除连接？",description:"将删除「"+p.name+"」的连接设置，不会删除密钥文件。",accept:"删除连接",danger:true}))return;
-      try{await api("/api/profile/remove",{data:{name:p.name}});$("#profile-dialog").close();await reloadProfiles(); note("已删除连接 "+p.name);}
+      if(!await showAppPrompt({title:"删除连接？",description:"将删除「"+p.name+"」的连接和已保存密码，不会删除密钥文件。",accept:"删除连接",danger:true}))return;
+      try{await api("/api/profile/remove",{data:{name:p.name}});profileDialog.close();await reloadProfiles();note("已删除连接 "+p.name);}
       catch(e){$("#profile-error").textContent=e.message;}
     },"delete-profile");
     form.querySelector(".dialog-end").prepend(del);
@@ -256,47 +303,53 @@ async function openProfile(p){
   form.elements.proxy_kind.value=p?.proxy?.kind||"";
   form.elements.proxy_host.value=p?.proxy?.host||"";
   form.elements.proxy_port.value=p?.proxy?.port||"";
-  proxyFields(form);
-  form.elements.password_save.checked=!!p?.password_saved;
-  profilePasswordFields(form);
-  const ref=form.elements.keyref;ref.replaceChildren(new Option("手动填写路径",""));
-  try{for(const k of await api("/api/keys"))if(k.ready)ref.append(new Option(k.name,k.path));ref.value=[...ref.options].some(o=>o.value===form.elements.key.value)?form.elements.key.value:"";}catch{}
-  $("#profile-dialog").showModal();
+  proxyFields(form);profileAuthentication();profileAdvancedSummary();
+  profileDialog.showModal();
+  await refreshProfileKeys();
 }
-$("#profile-form").addEventListener("submit",async e=>{
+profileForm.addEventListener("submit",async e=>{
   if(!["save","save-open"].includes(e.submitter?.value))return;
-  e.preventDefault();const b=e.submitter; const shouldOpen=b.value==="save-open";b.disabled=true;
-  const d=Object.fromEntries(new FormData(e.target).entries());
+  e.preventDefault();if(profileSaving)return;
+  const shouldOpen=e.submitter.value==="save-open";
+  const form=e.currentTarget, d=Object.fromEntries(new FormData(form).entries());
   let entered=d.edit_password||"";
-  const persist=!!d.password_save&&!!entered;
-  delete d.edit_password;delete d.password_save;
+  delete d.edit_password;
+  const persist=!!entered&&passwordVault;
   if(entered&&!persist&&!shouldOpen){
-    $("#profile-error").textContent="若不保存密码，请点「保存并连接」或清空密码。";b.disabled=false;return;
+    $("#profile-error").textContent="此平台不能保存密码。请点「保存并连接」仅使用一次，或清空密码。";return;
   }
   const props={names:[d.name.trim()],group:d.group.trim(),timeout:+d.timeout,auth:d.auth,encoding:d.encoding};
+  d.auth_mode=d.auth;
+  d.key=d.auth==="key"?(d.keyref||""):d.auth==="auto"?oldProfileKey:"";
   for(const k of ["keyref","group","timeout","auth","encoding"])delete d[k];
   d.port=+d.port;d.keep=+d.keep;d.replace=!!editing;
   d.proxy_host=(d.proxy_host||"").trim();
   d.proxy_port=+(d.proxy_port||0);
   d.jump=d.jump||"";
-  for(const k of ["name","user","host","key","jump"])d[k]=d[k].trim();
+  for(const k of ["name","user","host","jump"])d[k]=d[k].trim();
+  profileSaving=true;
+  const controls=[...form.querySelectorAll("button[value=save],button[value=save-open]")];
+  for(const button of controls)button.disabled=true;
+  let saved=false;
   try{
     await api("/api/profile",{data:d});
+    saved=true;
     const savedName=d.name.toLowerCase();
-    editing=savedName;e.target.elements.name.readOnly=true;
+    editing=savedName;form.elements.name.readOnly=true;
     await api("/api/prefs/sessions",{data:props});
-    e.target.elements.edit_password.value="";
     if(persist){
       await api("/api/password/store",{data:{name:d.name,user:d.user,host:d.host,port:d.port,password:entered}});
       entered="";
     }
-    $("#profile-dialog").close();await reloadProfiles();note("已保存连接 "+d.name);
+    form.elements.edit_password.value="";
+    profileDialog.close();await reloadProfiles();note(persist?"已保存连接和加密密码":"已保存连接 "+d.name);
     if(shouldOpen){
       const p=profiles.find(p=>p.name===savedName);
       if(p){if(entered)connectWithPassword(p,entered);else openConnection(p);}
     }
   }
-  catch(ex){$("#profile-error").textContent=ex.message;}finally{entered="";b.disabled=false;}
+  catch(ex){$("#profile-error").textContent=(saved&&persist?"连接已保存，密码未保存：":"")+ex.message;}
+  finally{entered="";profileSaving=false;for(const button of controls)button.disabled=false;}
 });
 
 const tunnelLabels={local:"本地转发",remote:"远程转发",socks:"动态 SOCKS5"};
@@ -673,7 +726,6 @@ for(const [label,cmd] of [["磁盘空间","df -h"],["系统运行时间","uptime
     $("#quick-dialog").close();sendCommand(s,cmd,$("#command-save").checked);
   },"quick-option"));
 }
-$("#profile-form").elements.keyref.onchange=e=>{if(e.target.value)$("#profile-form").elements.key.value=e.target.value;};
 const passForm=$("#password-form"), passDialog=$("#password-dialog");
 let lastDirect=null;
 function passPreset(){
@@ -762,21 +814,14 @@ $("#key-gen").addEventListener("submit",e=>{
 });
 
 const pasteDialog=$("#paste-dialog"),pasteForm=$("#paste-form");
-let pasteIntoProfile=false;
-function openPaste(forProfile) {
-  pasteIntoProfile=forProfile;
+function openPaste() {
   pasteForm.reset();
   pasteForm.elements.contents.classList.remove("revealed");
   $("#paste-show").textContent="显示文本";
   $("#paste-error").textContent="";
-  if(forProfile){
-    const alias=$("#profile-form").elements.name.value.trim();
-    if(alias)pasteForm.elements.keyname.value=alias+" 私钥";
-  }
   pasteDialog.showModal();
 }
-$("#profile-paste").onclick=()=>openPaste(true);
-$("#keys-paste").onclick=()=>openPaste(false);
+$("#keys-paste").onclick=openPaste;
 pasteDialog.addEventListener("close",()=>{pasteForm.elements.contents.value="";});
 $("#paste-show").onclick=()=>{
   const visible=pasteForm.elements.contents.classList.toggle("revealed");
@@ -785,22 +830,16 @@ $("#paste-show").onclick=()=>{
 pasteForm.addEventListener("submit",async e=>{
   if(e.submitter?.value!=="import")return;
   e.preventDefault();
-  const button=e.submitter, forProfile=pasteIntoProfile;
+  const button=e.submitter;
   button.disabled=true;$("#paste-error").textContent="";
   const input={name:pasteForm.elements.keyname.value.trim(),contents:pasteForm.elements.contents.value};
   pasteForm.elements.contents.value="";
   try{
     const pending=api("/api/keys/paste",{data:input});
     input.contents="";
-    const k=await pending;
+    await pending;
     pasteDialog.close();
-    if(forProfile){
-      const f=$("#profile-form");
-      f.elements.keyref.append(new Option(k.name,k.path));
-      f.elements.keyref.value=k.path;
-      f.elements.key.value=k.path;
-      note("私钥已写入连接设置，点「保存连接」应用。");
-    }else{await refreshKeys();note("私钥已导入本机。");}
+    await refreshKeys();note("私钥已导入本机。");
   }catch(e){$("#paste-error").textContent=e.message;}
   finally{button.disabled=false;}
 });

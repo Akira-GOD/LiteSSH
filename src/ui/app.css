@@ -92,3 +92,38 @@ textarea{width:100%;resize:vertical;min-height:75px;max-height:42vh;border:1px s
 .credential-actions label{display:flex;align-items:center;gap:6px;margin:0}
 .credential-actions button{padding:4px 8px}
 .credential-fields .muted,#direct-saved-password{color:var(--muted);font-size:12px}
+
+/* Compact connection editor, with bounded scrolling and persistent actions. */
+#profile-dialog{width:min(520px,calc(100vw - 28px));max-height:calc(100dvh - 28px);padding:0;overflow:hidden}
+#profile-form{display:grid;grid-template-rows:auto minmax(0,1fr) auto;max-height:calc(100dvh - 30px)}
+#profile-form .profile-head{padding:16px 19px 13px;margin:0;border-bottom:1px solid var(--line)}
+#profile-form .profile-body{padding:13px 19px;overflow:auto;overscroll-behavior:contain}
+.profile-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:10px 12px}
+.profile-name-field{grid-column:span 7}
+.profile-auth-field{grid-column:span 5}
+.profile-host-field{grid-column:span 6}
+.profile-user-field{grid-column:span 3}
+.profile-port-field{grid-column:span 3}
+#profile-form :is(.profile-grid,.credential-main) label{display:grid;gap:4px;color:var(--muted)}
+#profile-form :is(.profile-grid,.credential-main) :is(input,select){width:100%;color:var(--ink)}
+#profile-form .credential-fields{margin-top:12px;padding:9px 10px;gap:5px}
+.credential-main{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:end}
+#profile-form .credential-fields p{margin:0}
+.profile-advanced{margin-top:12px;border:1px solid var(--line);border-radius:5px}
+.profile-advanced summary{list-style:none;display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 10px;cursor:pointer}
+.profile-advanced summary::-webkit-details-marker{display:none}
+.profile-advanced summary span::before{content:"›";display:inline-block;margin-right:7px;color:var(--cyan)}
+.profile-advanced[open] summary span::before{transform:rotate(90deg)}
+.profile-advanced summary span{flex-shrink:0}.profile-advanced summary small{color:var(--muted);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.profile-advanced .form-grid{padding:10px;border-top:1px solid var(--line);gap:8px}
+#profile-error:empty{display:none}
+#profile-form .profile-actions{padding:10px 19px;margin:0;border-top:1px solid var(--line);flex-wrap:wrap}
+@media(max-width:440px){
+  #profile-form :is(.profile-head,.profile-body,.profile-actions){padding-inline:12px}
+  .profile-grid{gap:8px}
+  .profile-name-field,.profile-auth-field{grid-column:span 6}
+  .profile-host-field{grid-column:span 5}
+  .profile-user-field{grid-column:span 4}
+  .profile-port-field{grid-column:span 3}
+  .credential-main{grid-template-columns:minmax(0,1fr) auto}
+}

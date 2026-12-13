@@ -634,6 +634,8 @@ struct Save {
     proxy_host: String,
     #[serde(default)]
     proxy_port: u16,
+    #[serde(default)]
+    auth_mode: String,
 }
 #[derive(Deserialize)]
 struct SavedPassword {
@@ -833,6 +835,16 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
         }
         (true, "/api/profile") => {
             let a: Save = data(req)?;
+            match a.auth_mode.as_str() {
+                "key" if !has_managed_key(app, &a.key) => {
+                    return Err(err("请从密钥管理器选择一个已就绪的私钥"));
+                }
+                "password" if !a.key.is_empty() => {
+                    return Err(err("密码登录不应同时指定私钥"));
+                }
+                "" | "auto" | "key" | "password" => {}
+                _ => return Err(err("登录方式无效")),
+            }
             let mut v = vec![
                 a.name,
                 format!("{}@{}", a.user, a.host),

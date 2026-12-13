@@ -271,6 +271,17 @@ pub fn keys(app: &App) -> Value {
     let r = app.records.lock().unwrap();
     json!(r.keys.iter().map(|k|json!({"name":k.name,"path":k.path,"ready":Path::new(&k.path).is_file(),"public":public_path(k).is_file()})).collect::<Vec<_>>())
 }
+pub fn has_managed_key(app: &App, path: &str) -> bool {
+    !path.is_empty()
+        && Path::new(path).is_file()
+        && app
+            .records
+            .lock()
+            .unwrap()
+            .keys
+            .iter()
+            .any(|key| key.path == path)
+}
 pub fn forget_key(app: &App, name: &str) -> Res<()> {
     let mut r = app.records.lock().unwrap();
     r.keys.retain(|k| k.name != name);
