@@ -37,3 +37,5 @@ textarea{width:100%;resize:vertical;min-height:75px;max-height:42vh;border:1px s
 @media(max-width:900px){.toolbar-actions button{padding:5px 5px;font-size:11px}.topright button{padding:5px 6px;font-size:11px}.scope span{display:none}}
 
 .update-pref{display:flex;align-items:center;gap:8px;border-top:1px solid var(--line);margin-top:12px;padding-top:9px}.update-pref span{white-space:normal}
+
+.status-end{display:flex;align-items:center;gap:9px;white-space:nowrap}.status-end button{padding:1px 6px;border:1px solid transparent;background:transparent;font:11px var(--mono);color:var(--cyan)}.status-end button:hover:not(:disabled){border-color:var(--line);text-decoration:underline}.status-end button[aria-busy=true]{opacity:.7}@media(max-width:530px){.status-end #status-meta{display:none}}

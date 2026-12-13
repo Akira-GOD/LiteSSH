@@ -1008,8 +1008,13 @@ fn handle(app: &App, mut req: Request) {
         Http::error(405, "不支持此方法").send(req);
         return;
     }
+    if url == "/" {
+        let page =
+            include_str!("ui/index.html").replace("__LITESSH_VERSION__", env!("CARGO_PKG_VERSION"));
+        Http::bytes("text/html; charset=utf-8", page.into_bytes()).send(req);
+        return;
+    }
     let asset: Option<(&str, &[u8])> = match url.as_str() {
-        "/" => Some(("text/html; charset=utf-8", include_bytes!("ui/index.html"))),
         "/app.css" => Some(("text/css; charset=utf-8", include_bytes!("ui/app.css"))),
         "/app.js" => Some((
             "text/javascript; charset=utf-8",

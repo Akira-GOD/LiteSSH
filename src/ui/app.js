@@ -173,7 +173,7 @@ function refreshWorkspace(){
   $("#term-clear").disabled=!active;
   $("#term-copy").disabled=!active?.term.hasSelection();
   $("#term-disconnect").disabled=!active||active.closed;
-  $("#status-meta").textContent=active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?(active.failed?"连接失败":"已断开"):"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "LiteSSH / 2.4.1";
+  $("#status-meta").textContent=active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?(active.failed?"连接失败":"已断开"):"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "未连接";
   $("#history-open").disabled=!active||!!active.kind;
   $("#forward").disabled=!hasFileTools(active);
   $("#key-debug").disabled=!active?.saved || active.kind==="keygen" || active.kind==="verify";
@@ -715,20 +715,29 @@ reloadProfiles().catch(e=>note(e.message,true));
 
 
 const updDialog=$("#update-dialog"), updText=$("#update-description"), updTitle=$("#update-title");
-let offeredVersion=null, dismissedVersion=null, updateLoading=false, updatePoll=null;
+let offeredVersion=null, dismissedVersion=null, updateLoading=false, updatePoll=null, userCheck=false;
+const versionButton=$("#app-version");
 function updateTimer(delay){
   clearTimeout(updatePoll);
   if(delay)updatePoll=setTimeout(()=>readUpdate(),delay);
 }
 function showUpdate(data,manual){
   const state=$("#update-pref-state"), current="当前 v"+data.current;
-  $("#update-check").disabled=["checking","downloading","restarting"].includes(data.state);
+  const busy=["checking","downloading","restarting"].includes(data.state);
+  $("#update-check").disabled=versionButton.disabled=busy;
+  versionButton.setAttribute("aria-busy",String(busy));
+  versionButton.textContent="v"+data.current;
+  versionButton.title=busy?"正在处理更新":"点击检查 GitHub 更新";
+  if(!busy && data.state!=="idle")userCheck=false;
   switch(data.state){
     case "idle":
     case "checking":state.textContent=current+" · 正在检查 GitHub…";updateTimer(1300);break;
-    case "current":state.textContent=current+" · 已是最新版";updateTimer(0);break;
-    case "no_release":state.textContent=current+" · 暂无已发布的版本";updateTimer(0);break;
-    case "unsupported":state.textContent=data.error;updateTimer(0);break;
+    case "current":
+      state.textContent=current+" · 已是最新版";if(manual)note("已是最新版（v"+data.current+"）。");updateTimer(0);break;
+    case "no_release":
+      state.textContent=current+" · 暂无已发布的版本";if(manual)note("GitHub 暂无可安装的发布版本。");updateTimer(0);break;
+    case "unsupported":
+      state.textContent=data.error;if(manual)note(data.error,true);updateTimer(0);break;
     case "available":
       offeredVersion=data.version;
       state.textContent=current+" · 可更新至 v"+offeredVersion;
@@ -762,17 +771,34 @@ function showUpdate(data,manual){
 async function readUpdate(manual=false){
   if(updateLoading)return;
   updateLoading=true;
-  try{showUpdate(await api("/api/update"),manual);}
-  catch(e){if(!closing)$("#update-pref-state").textContent="目前无法读取更新状态。";}
+  try{showUpdate(await api("/api/update"),manual||userCheck);}
+  catch(e){
+    if(!closing){
+      const message="目前无法读取更新状态。";
+      $("#update-pref-state").textContent=message;
+      if(userCheck)note(message,true);
+      userCheck=false;$("#update-check").disabled=versionButton.disabled=false;
+      versionButton.setAttribute("aria-busy","false");
+    }
+  }
   finally{updateLoading=false;}
 }
-$("#update-check").onclick=async()=>{
+async function checkFromButton(){
+  if(userCheck || versionButton.disabled)return;
+  userCheck=true;dismissedVersion=null;
+  $("#update-check").disabled=versionButton.disabled=true;
+  versionButton.setAttribute("aria-busy","true");
+  note("正在检查 GitHub 更新…");
   try{
-    dismissedVersion=null;
     await api("/api/update/check",{data:{}});
     await readUpdate(true);
-  }catch(e){note(e.message,true);}
-};
+    if(userCheck)updateTimer(850);
+  }catch(e){
+    userCheck=false;$("#update-check").disabled=versionButton.disabled=false;
+    versionButton.setAttribute("aria-busy","false");note(e.message,true);
+  }
+}
+$("#update-check").onclick=versionButton.onclick=checkFromButton;
 $("#update-later").onclick=()=>{dismissedVersion=offeredVersion;updDialog.close();};
 updDialog.addEventListener("cancel",e=>{
   if($("#update-later").disabled){e.preventDefault();return;}
