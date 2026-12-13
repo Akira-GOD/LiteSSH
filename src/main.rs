@@ -38,7 +38,7 @@ fn err(s: impl Into<String>) -> Box<dyn std::error::Error> {
     s.into().into()
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Profile {
     user: String,
     host: String,

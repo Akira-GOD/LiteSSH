@@ -41,7 +41,7 @@ function sessionState(n){
   return t.some(x=>x.failed)?["failed","连接失败"]:["","未连接"];
 }
 let passwordVault=false;
-let profiles=[], tabs=[], active=null, panel="files", editing=null, epoch=0, statsBusy=false, closing=false;
+let profiles=[], tabs=[], active=null, panel="overview", editing=null, closing=false;
 const els={profiles:$("#profiles"),tabs:$("#tabs"),welcome:$("#welcome"),stage:$("#terminal-stage"),scope:$("#scope"),path:$("#path"),files:$("#file-list"),stats:$("#stats-list")};
 function node(tag,value,cls){const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n;}
 function btn(label,fn,cls){const b=node("button",label,cls);b.type="button";b.addEventListener("click",fn);return b;}
@@ -116,7 +116,14 @@ async function request(path, opts={}){
 async function api(path,opts){return (await request(path,opts)).json();}
 function profileOf(s){return profiles.find(x=>x.name===s?.saved)||s?.profile;}
 function hasShell(s){return !!s&&!s.kind&&!s.closed&&!!s.id&&s.auth;}
-function hasFileTools(s){return !!s&&!s.kind&&!!s.saved;}
+function hasFileTools(s){return hasShell(s)&&!s.destroyed;}
+function sessionHeaders(s,more={}){return {...more,"X-Lite-Session":s.id};}
+function syncServerPanels(s){
+  if(!hasFileTools(s)||s.overviewStarted)return;
+  s.overviewStarted=true;
+  listFiles(s.path,s);
+  status(s);
+}
 function showProfiles(){
   const needle=$("#search").value.trim().toLowerCase();
   els.profiles.replaceChildren();
@@ -391,13 +398,12 @@ function select(s){
   if(active)active.draft=$("#command-line").value;
   active=s;
   $("#command-line").value=s?.draft||"";
-  epoch++;
   refreshWorkspace();
   if(panel==="log")renderLog();
   if(s){
     els.path.value=s.path;
-    if(hasFileTools(s)){renderFiles(s.files);renderStats(s.stats);}
-    else {renderFiles(null);renderStats(null);}
+    renderFiles(hasFileTools(s)?s.files:null);renderStats(hasFileTools(s)?s.stats:null);
+    syncServerPanels(s);
     requestAnimationFrame(()=>{if(active===s)fit(s,true);});
   }else{renderFiles(null);renderStats(null);}
 }
@@ -476,6 +482,7 @@ async function poll(s){
         if(s===active)note(s.tunnel.description+"；监听已就绪。");
       }
       refreshWorkspace();
+      if(r.headers.get("X-Lite-Closed")!=="true")syncServerPanels(s);
     }
     const problem=r.headers.get("X-Lite-Problem");
     if(problem && problem!==s.problem){
@@ -498,11 +505,13 @@ async function poll(s){
         addLog(s,s.auth?"SSH 已断开":!s.kind?"SSH 未建立或已结束":"任务已结束",!s.kind&&!s.auth);
         s.term.writeln(s.kind==="keygen"?"\r\n[密钥任务已结束，请回管理器检查]":"\r\n[连接已关闭]");
       }
-      refreshWorkspace();return;
+      refreshWorkspace();
+      if(s===active){renderFiles(null);renderStats(null);}
+      return;
     }
     setTimeout(()=>poll(s),s===active?48:260);
   }catch(e){
-    if(!s.destroyed&&!closing){s.closed=true;s.failed=true;addLog(s,"终端通道断开",true);s.term.writeln("\r\n["+e.message+"]");refreshWorkspace();note(e.message,true);}
+    if(!s.destroyed&&!closing){s.closed=true;s.failed=true;addLog(s,"终端通道断开",true);s.term.writeln("\r\n["+e.message+"]");refreshWorkspace();if(s===active){renderFiles(null);renderStats(null);note(e.message,true);}}
   }
 }
 async function requestClose(s){
@@ -526,7 +535,13 @@ function size(n){if(n<1024)return n+" B";if(n<1048576)return (n/1024).toFixed(1)
 function when(t){return t?new Date(t*1000).toLocaleString("zh-CN",{hour12:false}):"—";}
 function renderFiles(x){
   els.files.replaceChildren();
-  if(!x){els.files.append(node("p",hasFileTools(active)?"点「刷新」读取当前目录。文件面板使用密钥或 ssh-agent。":active&&!active.kind?"临时密码连接只开放终端；文件面板请使用已保存的密钥连接。":"打开 SSH 标签后，可刷新此处浏览远程文件。","muted initial"));return;}
+  if(!hasFileTools(active)){els.files.append(node("p","SSH 认证成功后自动读取远程目录。","muted initial"));return;}
+  if(active.filesPending)els.files.append(node("p","正在读取远程目录…","muted initial"));
+  if(active.filesError)els.files.append(node("p",active.filesError,"errorline initial"));
+  if(!x){
+    if(!active.filesPending&&!active.filesError)els.files.append(node("p","点「刷新」读取当前目录。","muted initial"));
+    return;
+  }
   const tbl=node("table");const head=tbl.createTHead().insertRow();
   for(const t of ["名称","大小","修改时间","操作"])head.append(node("th",t));
   const body=tbl.createTBody();
@@ -547,68 +562,80 @@ function renderFiles(x){
   if(!x.entries.length)els.files.append(node("p","此目录为空。","muted initial"));
   if(x.truncated)els.files.append(node("p","目录较大：最多显示约 2,000 项。","muted initial"));
 }
-async function listFiles(p){
-  const s=active;if(!hasFileTools(s))return;
-  const k=++epoch;note("正在读取远程目录…");
+async function listFiles(p,s=active){
+  if(!hasFileTools(s))return;
+  const k=s.fileRequest=(s.fileRequest||0)+1;
+  s.filesPending=true;s.filesError=null;
+  if(s===active)renderFiles(s.files);
   try{
-    const x=await api("/api/files/list",{data:{name:s.saved,path:p||"."}});
-    if(s!==active||k!==epoch)return;
-    s.path=x.path;s.files=x;els.path.value=x.path;renderFiles(x);note("已读取 "+x.entries.length+" 项");
-  }catch(e){if(s===active&&k===epoch)note(e.message,true);}
+    const x=await api("/api/files/list",{headers:sessionHeaders(s),data:{name:s.saved||"",path:p||"."}});
+    if(!hasFileTools(s)||k!==s.fileRequest)return;
+    s.path=x.path;s.files=x;
+    if(s===active)els.path.value=x.path;
+  }catch(e){if(hasFileTools(s)&&k===s.fileRequest)s.filesError=e.message;}
+  finally{
+    if(k===s.fileRequest){
+      s.filesPending=false;
+      if(s===active&&hasFileTools(s))renderFiles(s.files);
+    }
+  }
 }
 async function download(path) {
-  const s=active;if(!s)return;
+  const s=active;if(!hasFileTools(s))return;
   note("正在下载 "+basename(path)+"…");
   try{
-    const r=await request("/api/files/download",{data:{name:s.saved,path}});
-    const href=URL.createObjectURL(await r.blob());const a=node("a");a.href=href;a.download=basename(path);document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),20000);
-    note("已交给下载管理器："+basename(path));
-  }catch(e){note(e.message,true);}
+    const r=await request("/api/files/download",{headers:sessionHeaders(s),data:{name:s.saved||"",path}});
+    const blob=await r.blob();
+    if(!hasFileTools(s))return;
+    const href=URL.createObjectURL(blob);const a=node("a");a.href=href;a.download=basename(path);document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),20000);
+    if(s===active)note("已交给下载管理器："+basename(path));
+  }catch(e){if(s===active)note(e.message,true);}
 }
 function safeName(s){return !!s&&!s.includes("/")&&!s.includes("\\")&&![".",".."].includes(s)&&!/[\x00-\x1f\x7f]/.test(s);}
 async function changeFile(action,data,s=active){
-  if(!s||s.destroyed)return;
-  try{await api("/api/files/"+action,{data:{name:s.saved,...data}});if(active===s)await listFiles(s.path);}
-  catch(e){note(e.message,true);}
+  if(!hasFileTools(s))return;
+  try{await api("/api/files/"+action,{headers:sessionHeaders(s),data:{name:s.saved||"",...data}});await listFiles(s.path,s);}
+  catch(e){if(s===active)note(e.message,true);}
 }
 async function rename(path,name){
-  const s=active;
+  const s=active;if(!hasFileTools(s))return;
   const dest=await showAppPrompt({title:"重命名",description:path,field:"新名称",initial:name,accept:"重命名"});
   if(dest===null||dest===name)return;
   if(!safeName(dest)){note("名称无效。",true);return;}
   changeFile("rename",{path,dest:join(parent(path),dest)},s);
 }
 async function remove(path,dir){
-  const s=active;
+  const s=active;if(!hasFileTools(s))return;
   if(await showAppPrompt({title:"删除远程"+(dir?"目录":"文件")+"？",description:path+(dir?"\n只支持删除空目录。":""),accept:"删除",danger:true}))changeFile("remove",{path,dir},s);
 }
 $("#mkdir").onclick=async()=>{
-  const s=active;if(!s)return;const path=s.path;
+  const s=active;if(!hasFileTools(s))return;const path=s.path;
   const n=await showAppPrompt({title:"新建目录",description:"当前位置："+path,field:"目录名称",accept:"创建"});
   if(n===null)return;if(!safeName(n)){note("目录名无效。",true);return;}
   changeFile("mkdir",{path:path==="."?n:join(path,n)},s);
 };
 function hex(s){return Array.from(E.encode(s),b=>b.toString(16).padStart(2,"0")).join("");}
-$("#upload").onclick=()=>$("#file").click();
+let uploadTarget;
+$("#upload").onclick=()=>{if(hasFileTools(active)){uploadTarget={s:active,path:active.path};$("#file").click();}};
 async function uploadOne(s,f,target=s?.path){
-  if(!f||!s||s.destroyed)return;
+  if(!f||!hasFileTools(s))return;
   if(f.size>32*1024*1024){note("单文件最大 32 MiB。",true);return;}
   if(!safeName(f.name)){note("文件名无效。",true);return;}
   const path=target==="."?f.name:join(target,f.name);
   try{
-    note("正在上传 "+f.name+"…");
-    await api("/api/files/upload",{body:f,headers:{"X-Lite-Profile":s.saved,"X-Lite-Path":hex(path)}});
-    if(active===s)await listFiles(s.path);
-    note("上传成功："+f.name);
-  }catch(ex){note(ex.message,true);}
+    if(active===s)note("正在上传 "+f.name+"…");
+    await api("/api/files/upload",{body:f,headers:sessionHeaders(s,{"X-Lite-Path":hex(path)})});
+    await listFiles(s.path,s);
+    if(active===s)note("上传成功："+f.name);
+  }catch(ex){if(active===s)note(ex.message,true);}
 }
-$("#file").onchange=e=>{const f=e.target.files[0];e.target.value="";uploadOne(active,f);};
-els.files.addEventListener("dragover",e=>{if(active&&!active.kind&&active.files){e.preventDefault();e.dataTransfer.dropEffect="copy";els.files.classList.add("drag");}});
+$("#file").onchange=e=>{const f=e.target.files[0],target=uploadTarget;uploadTarget=null;e.target.value="";if(target)uploadOne(target.s,f,target.path);};
+els.files.addEventListener("dragover",e=>{if(hasFileTools(active)&&active.files){e.preventDefault();e.dataTransfer.dropEffect="copy";els.files.classList.add("drag");}});
 els.files.addEventListener("dragleave",()=>els.files.classList.remove("drag"));
 els.files.addEventListener("drop",async e=>{
   e.preventDefault();els.files.classList.remove("drag");
   const s=active, files=e.dataTransfer.files;
-  if(!s||s.kind||!s.files)return;
+  if(!hasFileTools(s)||!s.files)return;
   if(files.length!==1){note("请一次拖入一个文件。",true);return;}
   // DataTransfer.files is only readable during the synchronous drop event.
   const file=files[0],target=s.path;
@@ -618,9 +645,9 @@ window.addEventListener("dragover",e=>e.preventDefault());
 window.addEventListener("drop",e=>e.preventDefault());
 function renderStats(s){
   els.stats.replaceChildren();
-  const loading=!!active?.metricsPending, error=active?.metricsError;
+  const loading=hasFileTools(active)&&active.metricsPending, error=hasFileTools(active)&&active.metricsError;
   if(!s){
-    els.stats.append(node("p",loading?"正在读取并采样 CPU 占用…":error||(!hasFileTools(active)?"请先打开已保存的普通 SSH 会话。监控支持 Linux / OpenWrt。":"点击「读取状态」。后台监控需要密钥或 ssh-agent。"),"muted initial"));
+    els.stats.append(node("p",loading?"正在读取并采样 CPU 占用…":error||(!hasFileTools(active)?"SSH 认证成功后自动读取状态。支持 Linux / OpenWrt。":"点「读取状态」重新采样。"),"muted initial"));
     return;
   }
   const grid=node("div",undefined,"metrics");
@@ -651,28 +678,30 @@ function renderStats(s){
   els.stats.append(grid,node("p",details,"muted stats-caption"),node("p",caption+(loading?" · 正在刷新…":error?" · 上次成功采样（刷新失败）":""),"muted stats-caption"));
   if(error)els.stats.append(node("p",error,"stats-caption stats-error"));
 }
-async function status(){
-  const s=active;if(!hasFileTools(s)||statsBusy)return;
-  statsBusy=true;s.metricsPending=true;s.metricsError=null;renderStats(s.stats);
+async function status(s=active){
+  if(!hasFileTools(s)||s.metricsPending)return;
+  s.metricsPending=true;s.metricsError=null;
+  if(s===active)renderStats(s.stats);
   try{
-    const x=await api("/api/status",{data:{name:s.saved}});
-    s.stats={...x,sampledAt:Date.now()};if(s===active)note("服务器状态已更新。");
-  }catch(e){s.metricsError=e.message;if(s===active)note(e.message,true);}
-  finally{statsBusy=false;s.metricsPending=false;if(s===active)renderStats(s.stats);}
+    const x=await api("/api/status",{headers:sessionHeaders(s),data:{name:s.saved||""}});
+    if(hasFileTools(s))s.stats={...x,sampledAt:Date.now()};
+  }catch(e){if(hasFileTools(s))s.metricsError=e.message;}
+  finally{s.metricsPending=false;if(s===active&&hasFileTools(s))renderStats(s.stats);}
 }
-$("#update-stats").onclick=status;
-$("#auto-stats").onchange=()=>{if($("#auto-stats").checked&&panel==="stats"&&!$("#panel-body").hidden)status();};
-setInterval(()=>{if(panel==="stats"&&$("#auto-stats").checked&&!$("#panel-body").hidden)status();},10000);
+$("#update-stats").onclick=()=>status();
+function refreshDashboard(){if(panel==="overview"&&$("#auto-stats").checked&&!$("#panel-body").hidden)status();}
+$("#auto-stats").onchange=refreshDashboard;
+setInterval(refreshDashboard,10000);
 $("#path").addEventListener("keydown",e=>{if(e.key==="Enter")listFiles(e.target.value);});
 $("#refresh").onclick=()=>listFiles(els.path.value);
-$("#up").onclick=()=>listFiles(active.path==="."?"..":parent(active.path));
+$("#up").onclick=()=>{if(hasFileTools(active))listFiles(active.path==="."?"..":parent(active.path));};
 $("#collapse").onclick=()=>{
   const p=$("#panel-body"),b=$("#collapse");p.hidden=!p.hidden;b.textContent=p.hidden?"展开":"收起";b.setAttribute("aria-expanded",String(!p.hidden));
 };
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=()=>{
-  panel=b.dataset.panel;for(const id of ["files","stats","log"])$("#"+id+"-panel").hidden=panel!==id;if(panel==="log")renderLog();
+  panel=b.dataset.panel;$("#server-overview").hidden=panel!=="overview";$("#log-panel").hidden=panel!=="log";
+  if(panel==="log")renderLog();
   for(const q of document.querySelectorAll("[data-panel]"))q.classList.toggle("selected",q===b);
-  if(panel==="stats"&&!$("#panel-body").hidden){renderStats(active?.stats);if(!active?.stats)status();}
 };
 $("#search").oninput=showProfiles;
 $("#new").onclick=$("#start").onclick=()=>openProfile();

@@ -19,7 +19,7 @@ use std::{
     io::{BufReader, BufWriter, Read},
     process::{Child as Process, ChildStdin, ChildStdout, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -51,6 +51,24 @@ struct Session {
     saved: Option<String>,
     encoding: String,
     auth: Arc<Mutex<AuthInfo>>,
+    panels: Arc<Mutex<Option<PanelTarget>>>,
+    panel_active: Arc<AtomicBool>,
+}
+struct PanelTarget {
+    profile: Profile,
+    password: Option<Arc<Secret>>,
+}
+impl Session {
+    fn enable_panels(&self, profile: Profile, password: Option<Arc<Secret>>) {
+        let mut target = self.panels.lock().unwrap();
+        if self.panel_active.load(Ordering::Acquire) {
+            *target = Some(PanelTarget { profile, password });
+        }
+    }
+    fn disable_panels(&self) {
+        self.panel_active.store(false, Ordering::Release);
+        self.panels.lock().unwrap().take();
+    }
 }
 #[derive(Default)]
 struct AuthInfo {
@@ -91,6 +109,7 @@ fn auth_details(log: &str, state: &mut AuthInfo) {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.disable_panels();
         if let Ok(child) = self.child.get_mut() {
             let _ = child.kill();
         }
@@ -102,6 +121,7 @@ struct App {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     secrets: Mutex<HashMap<String, Ask>>,
     vault_io: Mutex<()>,
+    panel_jobs: AtomicUsize,
     records: Mutex<Records>,
     updates: updater::SharedUpdate,
     stop: AtomicBool,
@@ -161,6 +181,37 @@ fn dims(rows: u16, cols: u16) -> PtySize {
     }
 }
 
+fn password_options(p: &Profile, timeout: u16) -> Res<Vec<String>> {
+    // Password auth always uses a known host, a fixed route, and no alternate
+    // authentication. A known application proxy is allowed, SSH jumps are not.
+    let proxy = p
+        .proxy
+        .as_ref()
+        .map_or(Ok("ProxyCommand=none".into()), |proxy| {
+            proxy.ssh_option(&p.host, p.port)
+        })?;
+    Ok([
+        "StrictHostKeyChecking=yes".to_owned(),
+        "BatchMode=no".into(),
+        "PasswordAuthentication=yes".into(),
+        "PreferredAuthentications=password".into(),
+        "KbdInteractiveAuthentication=no".into(),
+        "NumberOfPasswordPrompts=1".into(),
+        "PubkeyAuthentication=no".into(),
+        proxy,
+        "ProxyJump=none".into(),
+        "ProxyUseFdpass=no".into(),
+        "ControlMaster=no".into(),
+        "ControlPath=none".into(),
+        "CanonicalizeHostname=no".into(),
+        format!("HostName={}", p.host),
+        format!("ConnectTimeout={timeout}"),
+        "ForwardAgent=no".into(),
+    ]
+    .into_iter()
+    .flat_map(|v| ["-o".to_owned(), v])
+    .collect())
+}
 fn new_session(
     p: &Profile,
     size: PtySize,
@@ -245,28 +296,7 @@ fn new_session(
             "LITESSH_ASKPASS_PROMPT_VALUE",
             format!("{}@{}'s password:", p.user, p.host),
         );
-        let strict = [
-            "StrictHostKeyChecking=yes".to_owned(),
-            "BatchMode=no".into(),
-            "PasswordAuthentication=yes".into(),
-            "PreferredAuthentications=password".into(),
-            "KbdInteractiveAuthentication=no".into(),
-            "NumberOfPasswordPrompts=1".into(),
-            "PubkeyAuthentication=no".into(),
-            p.proxy
-                .as_ref()
-                .map_or(Ok("ProxyCommand=none".into()), |proxy| {
-                    proxy.ssh_option(&p.host, p.port)
-                })?,
-            "ProxyJump=none".into(),
-            "ControlMaster=no".into(),
-            "ControlPath=none".into(),
-            "CanonicalizeHostname=no".into(),
-            format!("HostName={}", p.host),
-            format!("ConnectTimeout={}", prefs.timeout),
-            "ForwardAgent=no".into(),
-        ];
-        args.splice(0..0, strict.into_iter().flat_map(|v| ["-o".to_owned(), v]));
+        args.splice(0..0, password_options(p, prefs.timeout)?);
     } else {
         cmd.env("SSH_ASKPASS_REQUIRE", "never");
         cmd.env_remove("LITESSH_ASKPASS_ID");
@@ -471,6 +501,10 @@ fn pty_command(
         closed: false,
     }));
     let auth = Arc::new(Mutex::new(AuthInfo::default()));
+    let panels = Arc::new(Mutex::new(None));
+    let panel_active = Arc::new(AtomicBool::new(true));
+    let pane = panels.clone();
+    let alive = panel_active.clone();
     let mut marker = MarkerFilter::default();
     if let Some(AuthProbe {
         log: Some(log),
@@ -543,6 +577,8 @@ fn pty_command(
         }
         push(&marker.pending);
         o.lock().unwrap().closed = true;
+        alive.store(false, Ordering::Release);
+        pane.lock().unwrap().take();
     });
     Ok(Arc::new(Session {
         master: Mutex::new(pair.master),
@@ -552,6 +588,8 @@ fn pty_command(
         saved,
         encoding,
         auth,
+        panels,
+        panel_active,
     }))
 }
 fn encode_terminal<'a>(encoding: &str, bytes: &'a [u8]) -> Res<std::borrow::Cow<'a, [u8]>> {
@@ -678,7 +716,8 @@ fn password_session(
         return Err(err("最多同时打开 16 个会话"));
     }
     let id = random_id()?;
-    let ask = create_ask(app, secret)?;
+    let secret = Arc::new(secret);
+    let ask = create_ask(app, secret.clone(), None)?;
     let prefs = saved
         .as_deref()
         .map(|n| session_prefs(app, n))
@@ -691,6 +730,7 @@ fn password_session(
             return Err(e);
         }
     };
+    s.enable_panels(p.clone(), Some(secret));
     sessions.insert(id.clone(), s);
     Ok(Http::json(
         json!({"id":id,"saved":saved,"label":format!("{}@{}",p.user,p.host),"encoding":encoding}),
@@ -744,7 +784,6 @@ struct Size {
 }
 #[derive(Deserialize)]
 struct Remote {
-    name: String,
     path: String,
     #[serde(default)]
     dest: String,
@@ -1012,8 +1051,10 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             };
             let prefs = session_prefs(app, &n);
             let encoding = prefs.encoding.clone();
+            let profile = load(&n)?;
+            let normal = forward.is_none();
             let s = new_session(
-                &load(&n)?,
+                &profile,
                 dims(a.rows, a.cols),
                 forward,
                 history_name,
@@ -1021,14 +1062,18 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
                 false,
                 prefs,
             )?;
+            if normal {
+                s.enable_panels(profile, None);
+            }
             sessions.insert(id.clone(), s);
             return Ok(Http::json(json!({"id":id,"encoding":encoding})));
         }
         (true, "/api/files/upload") => {
-            let name = header(req, "X-Lite-Profile").ok_or_else(|| err("缺少会话"))?;
+            let _job = panel_job(app)?;
+            let session = panel_session(app, req)?;
             let path = unhex(&header(req, "X-Lite-Path").ok_or_else(|| err("缺少路径"))?)?;
             let bytes = body(req, MAX_FILE)?;
-            let mut f = Sftp::open(&load(&name)?)?;
+            let mut f = Sftp::open(app, &session)?;
             f.upload(&path, &bytes)?;
             return Ok(ok());
         }
@@ -1040,8 +1085,10 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             | "/api/files/rename"
             | "/api/files/remove",
         ) => {
+            let _job = panel_job(app)?;
+            let session = panel_session(app, req)?;
             let a: Remote = data(req)?;
-            let mut s = Sftp::open(&load(&a.name)?)?;
+            let mut s = Sftp::open(app, &session)?;
             return Ok(match path {
                 "/api/files/list" => Http::json(s.list(&a.path)?),
                 "/api/files/download" => {
@@ -1062,9 +1109,9 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             });
         }
         (true, "/api/status") => {
-            let a: Value = data(req)?;
-            let n = a["name"].as_str().ok_or_else(|| err("缺少别名"))?;
-            return Ok(Http::json(stats(&load(n)?)?));
+            let _job = panel_job(app)?;
+            let session = panel_session(app, req)?;
+            return Ok(Http::json(stats(app, &session)?));
         }
         _ => {}
     }
@@ -1124,6 +1171,7 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
                 return Ok(ok());
             }
             (true, "close") => {
+                sess.disable_panels();
                 app.sessions.lock().unwrap().remove(id);
                 return Ok(ok());
             }
@@ -1221,6 +1269,7 @@ pub fn start() -> Res<()> {
         sessions: Mutex::new(HashMap::new()),
         secrets: Mutex::new(HashMap::new()),
         vault_io: Mutex::new(()),
+        panel_jobs: AtomicUsize::new(0),
         records: Mutex::new(load_records()?),
         updates: Arc::new(Mutex::new(updater::UpdateState::Idle)),
 
@@ -1282,15 +1331,78 @@ pub fn start() -> Res<()> {
     result
 }
 
-fn background(p: &Profile) -> Res<(Command, Vec<String>)> {
-    let b = Backend::find()?;
-    let mut cmd = b.cmd("ssh")?;
-    let mut args = managed_opts(p, "ssh")?;
+fn panel_session(app: &App, req: &Request) -> Res<Arc<Session>> {
+    let id =
+        header(req, "X-Lite-Session").ok_or_else(|| err("请先登录 SSH，再查看文件或服务器状态"))?;
+    let s = session(app, &id)?;
+    if !s.panel_active.load(Ordering::Acquire) || s.out.lock().unwrap().closed {
+        return Err(err("SSH 已断开，请重新连接"));
+    }
+    if !s.auth.lock().unwrap().connected || s.panels.lock().unwrap().is_none() {
+        return Err(err("文件和状态仅对已认证的普通 SSH 终端开放"));
+    }
+    Ok(s)
+}
+
+struct PanelJob<'a>(&'a AtomicUsize);
+impl Drop for PanelJob<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+fn panel_job(app: &App) -> Res<PanelJob<'_>> {
+    // Reserve HTTP workers for the one-use AskPass callback and terminal I/O.
+    let mut count = app.panel_jobs.load(Ordering::Acquire);
+    loop {
+        if count >= 4 {
+            return Err(err("正在处理其他文件或监控请求，请稍后刷新"));
+        }
+        match app.panel_jobs.compare_exchange_weak(
+            count,
+            count + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Ok(PanelJob(&app.panel_jobs)),
+            Err(current) => count = current,
+        }
+    }
+}
+struct PendingAsk<'a> {
+    app: &'a App,
+    token: String,
+}
+impl Drop for PendingAsk<'_> {
+    fn drop(&mut self) {
+        self.app.secrets.lock().unwrap().remove(&self.token);
+    }
+}
+
+struct PanelTransport<'a> {
+    command: Command,
+    args: Vec<String>,
+    host: String,
+    password: bool,
+    ask: Option<PendingAsk<'a>>,
+}
+fn background<'a>(app: &'a App, s: &Session) -> Res<PanelTransport<'a>> {
+    let target = s.panels.lock().unwrap();
+    let p = target
+        .as_ref()
+        .filter(|_| s.panel_active.load(Ordering::Acquire))
+        .ok_or_else(|| err("SSH 已断开，请重新连接"))?;
+    let host = p.profile.host.clone();
+    let mut cmd = Backend::find()?.cmd("ssh")?;
+    let mut args = managed_opts(&p.profile, "ssh")?;
     args.splice(
         0..0,
         [
             "-o".into(),
-            "BatchMode=yes".into(),
+            "StrictHostKeyChecking=yes".into(),
+            "-o".into(),
+            "ClearAllForwardings=yes".into(),
+            "-o".into(),
+            "ForwardAgent=no".into(),
             "-o".into(),
             "ConnectTimeout=8".into(),
             "-o".into(),
@@ -1302,13 +1414,50 @@ fn background(p: &Profile) -> Res<(Command, Vec<String>)> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW for noninteractive queries
+        cmd.creation_flags(0x08000000);
     }
-    cmd.env("SSH_ASKPASS_REQUIRE", "never");
-    Ok((cmd, args))
+    let ask = if let Some(secret) = &p.password {
+        if !p.profile.jump.is_empty() {
+            return Err(err("不会向 SSH 跳板自动提交密码"));
+        }
+        args.splice(0..0, password_options(&p.profile, 8)?);
+        let exe = env::current_exe()?;
+        let ask = create_ask(app, secret.clone(), Some(Arc::downgrade(&s.panel_active)))?;
+        cmd.env("SSH_ASKPASS", exe)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", "litessh")
+            .env("LITESSH_ASKPASS_ID", &ask.token)
+            .env("LITESSH_ASKPASS_HOST", &ask.host)
+            .env(
+                "LITESSH_ASKPASS_PROMPT_VALUE",
+                format!("{}@{}'s password:", p.profile.user, p.profile.host),
+            );
+        Some(PendingAsk {
+            app,
+            token: ask.token,
+        })
+    } else {
+        args.splice(0..0, ["-o".into(), "BatchMode=yes".into()]);
+        cmd.env("SSH_ASKPASS_REQUIRE", "never");
+        None
+    };
+    let password = ask.is_some();
+    Ok(PanelTransport {
+        command: cmd,
+        args,
+        host,
+        password,
+        ask,
+    })
 }
-fn stats(p: &Profile) -> Res<Value> {
-    let (mut cmd, args) = background(p)?;
+fn stats(app: &App, session: &Session) -> Res<Value> {
+    let PanelTransport {
+        command: mut cmd,
+        args,
+        host,
+        password,
+        ask: _ask,
+    } = background(app, session)?;
     let query = r#"export LC_ALL=C
 printf 'HOST '; hostname; printf 'UP '; cat /proc/uptime; printf 'LOAD '; cat /proc/loadavg
 awk '/^MemTotal:|^MemAvailable:|^MemFree:/ {print $1, $2}' /proc/meminfo
@@ -1320,13 +1469,18 @@ sample() {
 sample; sleep 1; sample"#;
     let out = cmd
         .args(args)
-        .args(["-T", "--", &p.host, query])
+        .args(["-T", "--", &host, query])
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {
         return Err(err(format!(
-            "状态读取失败：{}（先在终端确认指纹；后台需要密钥或 ssh-agent）",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "状态读取失败：{}。{}",
+            String::from_utf8_lossy(&out.stderr).trim(),
+            if password {
+                "后台沿用本次 SSH 密码；请检查认证或服务端执行权限"
+            } else {
+                "后台需要已授权密钥或 ssh-agent；若在终端手动输入了密码，请选密码登录后重连"
+            }
         )));
     }
     Ok(parse_stats(&String::from_utf8_lossy(&out.stdout)))
@@ -1429,6 +1583,7 @@ struct Sftp {
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     id: u32,
+    panel_active: Arc<AtomicBool>,
 }
 impl Drop for Sftp {
     fn drop(&mut self) {
@@ -1505,11 +1660,17 @@ fn attrs(v: &mut &[u8]) -> Res<(u64, u32, u32)> {
     Ok((size, mode, mtime))
 }
 impl Sftp {
-    fn open(p: &Profile) -> Res<Self> {
-        let (mut cmd, args) = background(p)?;
+    fn open(app: &App, session: &Session) -> Res<Self> {
+        let PanelTransport {
+            command: mut cmd,
+            args,
+            host,
+            password,
+            ask: _ask,
+        } = background(app, session)?;
         let mut child = cmd
             .args(args)
-            .args(["-T", "-s", "--", &p.host, "sftp"])
+            .args(["-T", "-s", "--", &host, "sftp"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1521,9 +1682,14 @@ impl Sftp {
             stdin,
             stdout,
             id: 0,
+            panel_active: session.panel_active.clone(),
         };
         s.send(&[1, 0, 0, 0, 3])?;
-        let r=s.recv().map_err(|_|err("SFTP 未连接：请检查连接和代理，在终端核对主机指纹；后台需使用密钥或 ssh-agent，服务器须支持 SFTP。"))?;
+        let r=s.recv().map_err(|_| if password {
+            err("无法读取服务器文件。后台沿用本次 SSH 密码；请确认服务器允许 SFTP")
+        } else {
+            err("无法读取服务器文件。请确认服务器支持 SFTP，并使用密钥、ssh-agent 或选择密码登录后重连")
+        })?;
         if r.first() != Some(&2) || read32(&mut &r[1..])? != 3 {
             return Err(err("服务器未提供 SFTP v3"));
         }
@@ -1541,6 +1707,9 @@ impl Sftp {
         Ok(b)
     }
     fn send(&mut self, data: &[u8]) -> Res<()> {
+        if !self.panel_active.load(Ordering::Acquire) {
+            return Err(err("SSH 已断开"));
+        }
         self.stdin.write_all(&(data.len() as u32).to_be_bytes())?;
         self.stdin.write_all(data)?;
         self.stdin.flush()?;

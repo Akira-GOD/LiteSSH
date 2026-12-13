@@ -10,8 +10,9 @@ impl Drop for Secret {
     }
 }
 pub struct Ask {
-    pub secret: Secret,
+    pub secret: Arc<Secret>,
     pub created: Instant,
+    pub panel: Option<std::sync::Weak<AtomicBool>>,
 }
 pub struct AskVars {
     pub host: String,
@@ -66,7 +67,11 @@ pub fn validate_password(secret: &Secret) -> Res<()> {
     Ok(())
 }
 
-pub fn create_ask(app: &App, secret: Secret) -> Res<AskVars> {
+pub fn create_ask(
+    app: &App,
+    secret: Arc<Secret>,
+    panel: Option<std::sync::Weak<AtomicBool>>,
+) -> Res<AskVars> {
     validate_password(&secret)?;
     let token = random_id()?;
     let mut map = app.secrets.lock().unwrap();
@@ -79,6 +84,7 @@ pub fn create_ask(app: &App, secret: Secret) -> Res<AskVars> {
         Ask {
             secret,
             created: Instant::now(),
+            panel,
         },
     );
     Ok(AskVars {
@@ -94,9 +100,15 @@ pub fn ask_reply(app: &App, req: Request) {
     } else {
         None
     };
-    if let Some(mut a) = secret.filter(|v| v.created.elapsed() < Duration::from_secs(35)) {
-        // Move bytes into the reply. This capability is consumed before responding.
-        let bytes = std::mem::take(&mut a.secret.0).into_bytes();
+    if let Some(a) = secret.filter(|v| {
+        v.created.elapsed() < Duration::from_secs(35)
+            && v.panel
+                .as_ref()
+                .is_none_or(|w| w.upgrade().is_some_and(|open| open.load(Ordering::Acquire)))
+    }) {
+        // This one-use capability is consumed before responding. The session's
+        // retained copy is never sent to its WebView and drops on disconnect.
+        let bytes = a.secret.0.as_bytes().to_vec();
         // zeroize response-owned bytes after the socket write, including send-failure paths
         let r = ScrubReader { bytes, offset: 0 };
         let len = r.bytes.len();

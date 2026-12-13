@@ -127,3 +127,30 @@ textarea{width:100%;resize:vertical;min-height:75px;max-height:42vh;border:1px s
   .profile-port-field{grid-column:span 3}
   .credential-main{grid-template-columns:minmax(0,1fr) auto}
 }
+
+/* SSH overview: file listing and telemetry stay visible together. */
+#panel-body{height:clamp(190px,29vh,320px)}
+#server-overview{height:100%;display:grid;grid-template-columns:minmax(0,1.65fr) minmax(240px,1fr)}
+#server-overview>section{min-width:0;min-height:0}
+#stats-panel{border-left:1px solid var(--line);overflow-y:auto}
+.panel-heading{font-size:12px;font-weight:650;color:var(--ink);margin:7px 11px 0}
+#files-panel .file-tools,#stats-panel .stat-controls{padding-block:5px;flex-wrap:wrap}
+#files-panel .file-tools input:not([type=file]){min-width:68px}
+#files-panel th:nth-child(2){width:63px}
+#files-panel th:nth-child(3),#files-panel td:nth-child(3){display:none}
+#files-panel th:nth-child(4){width:130px}
+#stats-list .metrics{grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+#stats-list .usage-metric{min-width:0;padding:6px}
+#stats-list .metric-sub{overflow-wrap:anywhere}
+@media(max-width:880px){
+  #server-overview{grid-template-columns:minmax(0,1.5fr) minmax(190px,1fr)}
+  #files-panel th:nth-child(2),#files-panel td:nth-child(2){display:none}
+  #files-panel th:nth-child(4){width:110px}
+  #files-panel td{padding-inline:4px}
+  #files-panel td button{margin-right:1px;padding-inline:4px}
+}
+@media(max-width:620px){
+  #server-overview{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(102px,1fr) minmax(82px,.7fr);overflow:auto}
+  #stats-panel{border-left:0;border-top:1px solid var(--line)}
+  #stats-panel .panel-heading{margin-top:4px}
+}
