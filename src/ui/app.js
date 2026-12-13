@@ -84,11 +84,12 @@ function refreshWorkspace(){
   const p=profileOf(active);
   els.welcome.hidden=!!active;
   for(const s of tabs)s.element.hidden=active!==s;
-  els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="verify"?"核对指纹 · "+active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
+  els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="verify"?"核对指纹 · "+active.name:active.kind==="key-debug"?"密钥诊断 · "+active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
     node("span",p?.host?p.user+"@"+p.host+":"+p.port:(active?.kind==="keygen"?"本机 OpenSSH":"选择一台服务器开始")));
   $("#quick").disabled=!hasShell(active);
   $("#history-open").disabled=!active||!!active.kind;
   $("#forward").disabled=!hasFileTools(active);
+  $("#key-debug").disabled=!active?.saved || active.kind==="keygen" || active.kind==="verify";
   for(const id of ["path","up","refresh","upload","mkdir","update-stats"])$("#"+id).disabled=!hasFileTools(active);
   for(const id of ["command-line","command-save","command-send"])$("#"+id).disabled=!hasShell(active);
 }
@@ -148,10 +149,11 @@ async function openTab(p,forward={},custom=null){
     s.id=x.id;if(custom)s.saved=x.saved||null;if(x.label)s.name=x.label;
     refreshWorkspace();
     if(s.destroyed){await api("/api/session/"+s.id+"/close",{data:{}});return;}
-    note(s.kind==="keygen"?"请在本地终端为新密钥设置口令。":s.kind==="verify"?"请对照可信的服务器指纹后再确认。":s.kind?"转发进程已启动；状态以终端输出为准。":"SSH 进程已启动；认证状态以终端输出为准。");
+    note(s.kind==="keygen"?"请在本地终端为新密钥设置口令。":s.kind==="verify"?"请对照可信的服务器指纹后再确认。":s.kind==="key-debug"?"日志会显示客户端尝试的密钥。分享报错时请遮住主机、用户和文件路径。":s.kind?"转发进程已启动；状态以终端输出为准。":"SSH 进程已启动；认证状态以终端输出为准。");
     if(!s.kind)term.writeln(custom?"LiteSSH · 密码仅用于这次验证；未受信任的主机请先核对指纹。":"LiteSSH · 正在发起 SSH 连接");
     else if(s.kind==="keygen")term.writeln("LiteSSH · 本地 ssh-keygen（不是远端服务器）。");
     else if(s.kind==="verify")term.writeln("请通过可信来源核对指纹，匹配再输入 yes。只检查指纹，不会进行密码登录；之后出现 Permission denied 是正常的。");
+    else if(s.kind==="key-debug")term.writeln("LiteSSH · 仅测试公钥认证，不尝试账号密码。");
     else term.writeln("LiteSSH · 转发进程已启动（Ctrl+C 停止）");
     fit(s,active===s);poll(s);
   }catch(e){s.closed=true;if(!s.destroyed){term.writeln("无法启动: "+e.message);showTabs();note(e.message,true);}}
@@ -306,6 +308,7 @@ for(const b of document.querySelectorAll("[data-panel]"))b.onclick=()=>{
 };
 $("#search").oninput=showProfiles;
 $("#new").onclick=$("#start").onclick=()=>openProfile();
+$("#key-debug").onclick=()=>{const p=profileOf(active);if(p&&active?.saved)openTab(p,{kind:"key-debug"});};
 $("#forward").onclick=()=>{if(active){$("#tunnel-form").reset();$("#tunnel-dialog").showModal();}};
 $("#tunnel-form").addEventListener("submit",e=>{
   if(e.submitter?.value!=="open")return;
@@ -391,6 +394,50 @@ $("#key-gen").addEventListener("submit",e=>{
   const name=new FormData(e.target).get("name");
   e.target.reset();keyDialog.close();
   openTab({name},{},{kind:"keygen",request:(rows,cols)=>api("/api/keys/generate",{data:{name,rows,cols}})});
+});
+
+const pasteDialog=$("#paste-dialog"),pasteForm=$("#paste-form");
+let pasteIntoProfile=false;
+function openPaste(forProfile) {
+  pasteIntoProfile=forProfile;
+  pasteForm.reset();
+  pasteForm.elements.contents.classList.remove("revealed");
+  $("#paste-show").textContent="显示文本";
+  $("#paste-error").textContent="";
+  if(forProfile){
+    const alias=$("#profile-form").elements.name.value.trim();
+    if(alias)pasteForm.elements.keyname.value=alias+" 私钥";
+  }
+  pasteDialog.showModal();
+}
+$("#profile-paste").onclick=()=>openPaste(true);
+$("#keys-paste").onclick=()=>openPaste(false);
+pasteDialog.addEventListener("close",()=>{pasteForm.elements.contents.value="";});
+$("#paste-show").onclick=()=>{
+  const visible=pasteForm.elements.contents.classList.toggle("revealed");
+  $("#paste-show").textContent=visible?"隐藏文本":"显示文本";
+};
+pasteForm.addEventListener("submit",async e=>{
+  if(e.submitter?.value!=="import")return;
+  e.preventDefault();
+  const button=e.submitter, forProfile=pasteIntoProfile;
+  button.disabled=true;$("#paste-error").textContent="";
+  const input={name:pasteForm.elements.keyname.value.trim(),contents:pasteForm.elements.contents.value};
+  pasteForm.elements.contents.value="";
+  try{
+    const pending=api("/api/keys/paste",{data:input});
+    input.contents="";
+    const k=await pending;
+    pasteDialog.close();
+    if(forProfile){
+      const f=$("#profile-form");
+      f.elements.keyref.append(new Option(k.name,k.path));
+      f.elements.keyref.value=k.path;
+      f.elements.key.value=k.path;
+      note("私钥已写入连接设置，点「保存连接」应用。");
+    }else{await refreshKeys();note("私钥已导入本机。");}
+  }catch(e){$("#paste-error").textContent=e.message;}
+  finally{button.disabled=false;}
 });
 const cmd=$("#command-line"),historyDialog=$("#history-dialog");
 let selectedHistory=null,historyRows=[];

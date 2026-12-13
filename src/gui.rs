@@ -162,7 +162,24 @@ fn new_session(
         ];
         args.splice(0..0, strict.into_iter().flat_map(|v| ["-o".to_owned(), v]));
     }
-    if let Some((kind, spec)) = forward {
+    if forward
+        .as_ref()
+        .is_some_and(|(kind, _)| kind == "key-debug")
+    {
+        args.splice(
+            0..0,
+            [
+                "-v".into(),
+                "-o".into(),
+                "PreferredAuthentications=publickey".into(),
+                "-o".into(),
+                "PasswordAuthentication=no".into(),
+                "-o".into(),
+                "KbdInteractiveAuthentication=no".into(),
+            ],
+        );
+        args.push("-tt".into());
+    } else if let Some((kind, spec)) = forward {
         let (flag, spec) = tunnel(&[kind, spec])?;
         args.extend([
             "-N".into(),
@@ -394,6 +411,13 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             return Ok(ok());
         }
         (false, "/api/keys") => return Ok(Http::json(keys(app))),
+        (true, "/api/keys/paste") => {
+            use zeroize::Zeroize;
+            let mut bytes = body(req, 114688)?;
+            let request = serde_json::from_slice::<PasteKey>(&bytes);
+            bytes.zeroize();
+            return Ok(Http::json(import_key(app, request?)?));
+        }
         (true, "/api/keys/add") => {
             let k: Key = data(req)?;
             register(app, k, true)?;

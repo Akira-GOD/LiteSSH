@@ -193,7 +193,12 @@ impl Profile {
             format!("User={}", self.user),
         ];
         if !self.key.is_empty() {
-            a.extend(["-i".into(), self.key.clone()]);
+            a.extend([
+                "-i".into(),
+                self.key.clone(),
+                "-o".into(),
+                "IdentitiesOnly=yes".into(),
+            ]);
         }
         if !self.jump.is_empty() {
             a.extend(["-J".into(), self.jump.clone()]);
@@ -498,6 +503,30 @@ fn one(a: &[String]) -> Res<&str> {
 }
 
 fn managed_opts(p: &Profile, tool: &str) -> Res<Vec<String>> {
+    if !p.key.is_empty() {
+        let path = Path::new(&p.key);
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ppk"))
+        {
+            return Err(err(
+                "这是 PuTTY .ppk；请用 PuTTYgen 导出 OpenSSH 私钥再导入。",
+            ));
+        }
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pub"))
+        {
+            return Err(err(
+                "选中的是 .pub 公钥；连接需要私钥，或去掉路径改用 ssh-agent。",
+            ));
+        }
+        if !path.is_file() {
+            return Err(err(
+                "指定的私钥文件不存在；请在连接设置重新选择或粘贴导入。",
+            ));
+        }
+    }
     let mut opts = p.opts(tool);
     if let Some(path) = env::var_os("LITESSH_SSH_CONFIG") {
         let path = PathBuf::from(path);

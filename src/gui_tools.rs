@@ -337,3 +337,187 @@ pub fn keygen(app: &App, name: String, rows: u16, cols: u16) -> Res<Value> {
     slots.insert(id.clone(), s);
     Ok(json!({"id":id,"name":name,"path":path}))
 }
+
+#[derive(Deserialize)]
+pub struct PasteKey {
+    name: String,
+    contents: String,
+}
+
+fn canonical_private(contents: Secret) -> Res<Secret> {
+    let input = contents.0.trim_start_matches('\u{feff}').trim();
+    if input.starts_with("PuTTY-User-Key-File") {
+        return Err(err(
+            "检测到 PuTTY PPK；请先用 PuTTYgen 导出为 OpenSSH 私钥。",
+        ));
+    }
+    if input.len() > 32768 {
+        return Err(err("私钥文本超过 32 KiB。"));
+    }
+    let normalized = Secret(format!("{}\n", input.replace("\r\n", "\n")));
+    let mut lines = normalized.0.lines();
+    let first = lines.next().unwrap_or("");
+    let end = match first {
+        "-----BEGIN OPENSSH PRIVATE KEY-----" => "-----END OPENSSH PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----" => "-----END RSA PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----" => "-----END EC PRIVATE KEY-----",
+        "-----BEGIN DSA PRIVATE KEY-----" => "-----END DSA PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----" => "-----END PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----" => "-----END ENCRYPTED PRIVATE KEY-----",
+        _ => {
+            return Err(err(
+                "请粘贴完整私钥（含 BEGIN/END）；.pub 公钥不能用于登录。",
+            ))
+        }
+    };
+    let mut base64_len = 0;
+    let mut closed = false;
+    for line in lines {
+        if closed {
+            return Err(err("私钥结束行后不能再有其他内容。"));
+        }
+        if line == end {
+            closed = true;
+            continue;
+        }
+        if first != "-----BEGIN OPENSSH PRIVATE KEY-----"
+            && (line.is_empty()
+                || line.starts_with("Proc-Type: ")
+                || line.starts_with("DEK-Info: "))
+        {
+            if line.chars().any(char::is_control) {
+                return Err(err("PEM 私钥头部格式不正确。"));
+            }
+            continue;
+        }
+        if line.is_empty()
+            || !line
+                .bytes()
+                .all(|x| x.is_ascii_alphanumeric() || b"+/=".contains(&x))
+        {
+            return Err(err("私钥正文格式不正确，请从原文件复制完整内容。"));
+        }
+        base64_len += line.len();
+    }
+    if !closed || base64_len < 32 || base64_len % 4 != 0 {
+        return Err(err("私钥不完整，请检查头、正文与结束行。"));
+    }
+    Ok(normalized)
+}
+
+#[cfg(windows)]
+fn restrict_windows_key(path: &Path) -> Res<()> {
+    use std::os::windows::process::CommandExt;
+    let root =
+        PathBuf::from(env::var_os("SystemRoot").ok_or_else(|| err("未找到 Windows 系统目录。"))?)
+            .join("System32");
+    const NO_WINDOW: u32 = 0x08000000;
+    let me = Command::new(root.join("whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(NO_WINDOW)
+        .output()?;
+    let output = String::from_utf8_lossy(&me.stdout);
+    let sid = output
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '"')
+        .find(|s| s.starts_with("S-1-") && s[2..].bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+        .ok_or_else(|| err("无法识别 Windows 当前用户，未写入私钥。"))?;
+    if !me.status.success() {
+        return Err(err("无法识别 Windows 当前用户，未写入私钥。"));
+    }
+    let acl = Command::new(root.join("icacls.exe"))
+        .arg(path)
+        .args(["/inheritancelevel:r", "/grant:r", &format!("*{sid}:F")])
+        .creation_flags(NO_WINDOW)
+        .output()?;
+    if !acl.status.success() {
+        return Err(err("无法把文件设为仅当前 Windows 用户可访问，未写入私钥。"));
+    }
+    Ok(())
+}
+
+pub fn import_key(app: &App, input: PasteKey) -> Res<Value> {
+    let contents = canonical_private(Secret(input.contents))?;
+    let name = key_name(&input.name)?;
+    if app
+        .records
+        .lock()
+        .unwrap()
+        .keys
+        .iter()
+        .any(|k| k.name.eq_ignore_ascii_case(&name))
+    {
+        return Err(err("密钥名称已存在，请换一个名称。"));
+    }
+    let dir = profiles()?
+        .parent()
+        .ok_or_else(|| err("无法保存到本地密钥目录"))?
+        .join("imported-keys");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("identity_{}", &random_id()?[..24]));
+    let path_text = path
+        .to_str()
+        .ok_or_else(|| err("本地密钥路径无法转换为文本。"))?
+        .to_owned();
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    let result = (|| -> Res<()> {
+        #[cfg(windows)]
+        restrict_windows_key(&path)?;
+        file.write_all(contents.0.as_bytes())?;
+        file.flush()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = result {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    // OpenSSH validates modern private key structure and can derive a public key from
+    // an unencrypted private key without prompting. Preserve encrypted keys as-is.
+    if let Ok(b) = Backend::find() {
+        if let Ok(mut cmd) = b.cmd("ssh-keygen") {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let out = cmd
+                .args(["-y", "-P", "", "-f", &path_text])
+                .stdin(Stdio::null())
+                .output();
+            if let Ok(out) = out {
+                if out.status.success() {
+                    let p = PathBuf::from(format!("{path_text}.pub"));
+                    let _ = fs::write(p, out.stdout);
+                } else if !String::from_utf8_lossy(&out.stderr)
+                    .to_ascii_lowercase()
+                    .contains("passphrase")
+                {
+                    let _ = fs::remove_file(&path);
+                    return Err(err(
+                        "OpenSSH 无法读取此私钥。请核对私钥格式、完整性或本机访问权限。",
+                    ));
+                }
+            }
+        }
+    }
+    if let Err(e) = register(
+        app,
+        Key {
+            name: name.clone(),
+            path: path_text.clone(),
+        },
+        true,
+    ) {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path_text}.pub"));
+        return Err(e);
+    }
+    Ok(json!({"name":name,"path":path_text}))
+}
