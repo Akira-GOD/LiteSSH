@@ -59,10 +59,15 @@ pub fn askpass_mode() -> Option<i32> {
     Some(if write().is_ok() { 0 } else { 1 })
 }
 
-pub fn create_ask(app: &App, secret: Secret) -> Res<AskVars> {
+pub fn validate_password(secret: &Secret) -> Res<()> {
     if secret.0.is_empty() || secret.0.len() > 1024 || secret.0.chars().any(char::is_control) {
-        return Err(err("请输入有效的 SSH 密码（不可包含控制字符）"));
+        return Err(err("SSH 密码需为 1–1024 字节，不能包含控制字符"));
     }
+    Ok(())
+}
+
+pub fn create_ask(app: &App, secret: Secret) -> Res<AskVars> {
+    validate_password(&secret)?;
     let token = random_id()?;
     let mut map = app.secrets.lock().unwrap();
     map.retain(|_, v| v.created.elapsed() < Duration::from_secs(35));

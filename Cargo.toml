@@ -1,6 +1,6 @@
 [package]
 name = "litessh"
-version = "2.5.1"
+version = "2.5.2"
 edition = "2021"
 rust-version = "1.88"
 description = "A small profile manager for OpenSSH"
@@ -22,6 +22,7 @@ getrandom = "0.2"
 zeroize = "1"
 encoding_rs = "0.8"
 sha2 = "0.10"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
 
 [[bin]]
 name = "litessh"
@@ -35,3 +36,4 @@ path = "src/desktop.rs"
 [target.'cfg(windows)'.dependencies]
 tao = { version = "0.32", default-features = false, features = ["rwh_06"] }
 wry = { version = "0.51", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

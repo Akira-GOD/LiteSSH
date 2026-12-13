@@ -1,4 +1,14 @@
 use super::*;
+#[path = "credential_vault.rs"]
+mod credential_vault;
+
+pub(super) fn forget_password(name: &str) -> Res<()> {
+    credential_vault::remove(name)
+}
+
+pub(super) fn reconcile_password(name: &str, p: &Profile) -> Res<()> {
+    credential_vault::invalidate_changed(name, p)
+}
 #[path = "gui_tools.rs"]
 mod support;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -16,6 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 use support::*;
+use zeroize::Zeroizing;
 #[cfg(windows)]
 #[path = "native_window.rs"]
 mod native_window;
@@ -90,6 +101,7 @@ struct App {
     host: String,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     secrets: Mutex<HashMap<String, Ask>>,
+    vault_io: Mutex<()>,
     records: Mutex<Records>,
     updates: updater::SharedUpdate,
     stop: AtomicBool,
@@ -580,7 +592,7 @@ fn info(name: &str, p: &Profile) -> Value {
         .proxy
         .as_ref()
         .map(|p| json!({"kind":p.kind,"host":p.host,"port":p.port}));
-    json!({"name":name,"user":p.user,"host":p.host,"port":p.port,"key":p.key,"jump":p.jump,"keep":p.keep,"proxy":proxy})
+    json!({"name":name,"user":p.user,"host":p.host,"port":p.port,"key":p.key,"jump":p.jump,"keep":p.keep,"proxy":proxy,"password_saved":credential_vault::available(name,p)})
 }
 fn all_profiles() -> Res<Vec<Value>> {
     let mut v = Vec::new();
@@ -624,6 +636,14 @@ struct Save {
     proxy_port: u16,
 }
 #[derive(Deserialize)]
+struct SavedPassword {
+    name: String,
+    password: String,
+    user: String,
+    host: String,
+    port: u16,
+}
+#[derive(Deserialize)]
 struct Open {
     name: String,
     rows: u16,
@@ -644,6 +664,37 @@ struct PasswordOpen {
     #[serde(default)]
     name: String,
 }
+fn password_session(
+    app: &App,
+    p: Profile,
+    saved: Option<String>,
+    size: PtySize,
+    secret: Secret,
+) -> Res<Http> {
+    let mut sessions = app.sessions.lock().unwrap();
+    if sessions.len() >= MAX_SESSIONS {
+        return Err(err("最多同时打开 16 个会话"));
+    }
+    let id = random_id()?;
+    let ask = create_ask(app, secret)?;
+    let prefs = saved
+        .as_deref()
+        .map(|n| session_prefs(app, n))
+        .unwrap_or_default();
+    let encoding = prefs.encoding.clone();
+    let s = match new_session(&p, size, None, saved.clone(), Some(&ask), false, prefs) {
+        Ok(s) => s,
+        Err(e) => {
+            app.secrets.lock().unwrap().remove(&ask.token);
+            return Err(e);
+        }
+    };
+    sessions.insert(id.clone(), s);
+    Ok(Http::json(
+        json!({"id":id,"saved":saved,"label":format!("{}@{}",p.user,p.host),"encoding":encoding}),
+    ))
+}
+
 fn password_profile(
     name: &str,
     user: String,
@@ -763,7 +814,11 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             )?;
             return Ok(ok());
         }
-        (false, "/api/prefs") => return Ok(Http::json(read_prefs(app))),
+        (false, "/api/prefs") => {
+            let mut v = read_prefs(app);
+            v["password_vault"] = json!(cfg!(windows));
+            return Ok(Http::json(v));
+        }
         (true, "/api/prefs/ui") => {
             write_ui(app, data(req)?)?;
             return Ok(ok());
@@ -802,12 +857,15 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             if a.replace {
                 v.push("--replace".into());
             }
+            let _vault = app.vault_io.lock().unwrap();
             add(&v)?;
             return Ok(ok());
         }
         (true, "/api/profile/remove") => {
             let a: Value = data(req)?;
             let n = a["name"].as_str().ok_or_else(|| err("缺少别名"))?;
+            let _vault = app.vault_io.lock().unwrap();
+            credential_vault::remove(n)?;
             fs::remove_file(profile_path(n)?)?;
             return Ok(ok());
         }
@@ -855,8 +913,41 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             }
             return Ok(Http::json(history(app, &n)));
         }
+        (true, "/api/password/store") => {
+            let bytes = Zeroizing::new(body(req, 12_288)?);
+            let a = serde_json::from_slice::<SavedPassword>(&bytes)?;
+            drop(bytes);
+            let secret = Secret(a.password);
+            let (user, host) = destination(&format!("{}@{}", a.user, a.host))?;
+            let _vault = app.vault_io.lock().unwrap();
+            let (p, name) = password_profile(&a.name, user, host, a.port)?;
+            let name = name.ok_or_else(|| err("请先保存连接，再保存密码"))?;
+            credential_vault::save(&name, &p, &secret)?;
+            return Ok(ok());
+        }
+        (true, "/api/password/remove") => {
+            let a: Value = data(req)?;
+            let name = alias(a["name"].as_str().ok_or_else(|| err("缺少连接名称"))?)?;
+            let _vault = app.vault_io.lock().unwrap();
+            credential_vault::remove(&name)?;
+            return Ok(ok());
+        }
+        (true, "/api/password/use") => {
+            let a: Open = data(req)?;
+            let name = alias(&a.name)?;
+            let (p, secret) = {
+                let _vault = app.vault_io.lock().unwrap();
+                let saved = load(&name)?;
+                let (p, _) = password_profile(&name, saved.user, saved.host, saved.port)?;
+                let secret = credential_vault::unlock(&name, &p)?;
+                (p, secret)
+            };
+            return password_session(app, p, Some(name), dims(a.rows, a.cols), secret);
+        }
         (true, "/api/verify-host") => {
-            let a: PasswordOpen = data(req)?;
+            let bytes = Zeroizing::new(body(req, 8192)?);
+            let a = serde_json::from_slice::<PasswordOpen>(&bytes)?;
+            drop(bytes);
             let secret = Secret(a.password);
             if !secret.0.is_empty() {
                 return Err(err("核对主机指纹时请不要发送密码"));
@@ -881,45 +972,13 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             return Ok(Http::json(json!({"id":id,"label":p.host})));
         }
         (true, "/api/password") => {
-            use zeroize::Zeroize;
-            let mut bytes = body(req, 8192)?;
-            let a = serde_json::from_slice::<PasswordOpen>(&bytes);
-            bytes.zeroize();
-            let a = a?;
+            let bytes = Zeroizing::new(body(req, 8192)?);
+            let a = serde_json::from_slice::<PasswordOpen>(&bytes)?;
+            drop(bytes);
             let secret = Secret(a.password);
             let (user, host) = destination(&format!("{}@{}", a.user, a.host))?;
             let (p, saved) = password_profile(&a.name, user, host, a.port)?;
-            let mut sessions = app.sessions.lock().unwrap();
-            if sessions.len() >= MAX_SESSIONS {
-                return Err(err("最多同时打开 16 个会话"));
-            }
-            let id = random_id()?;
-            let ask = create_ask(app, secret)?;
-            let prefs = saved
-                .as_deref()
-                .map(|n| session_prefs(app, n))
-                .unwrap_or_default();
-            let encoding = prefs.encoding.clone();
-            let launch = new_session(
-                &p,
-                dims(a.rows, a.cols),
-                None,
-                saved.clone(),
-                Some(&ask),
-                false,
-                prefs,
-            );
-            let s = match launch {
-                Ok(s) => s,
-                Err(e) => {
-                    app.secrets.lock().unwrap().remove(&ask.token);
-                    return Err(e);
-                }
-            };
-            sessions.insert(id.clone(), s);
-            return Ok(Http::json(
-                json!({"id":id,"saved":saved,"label":format!("{}@{}",p.user,p.host),"encoding":encoding}),
-            ));
+            return password_session(app, p, saved, dims(a.rows, a.cols), secret);
         }
         (true, "/api/open") => {
             let a: Open = data(req)?;
@@ -1149,6 +1208,7 @@ pub fn start() -> Res<()> {
         host,
         sessions: Mutex::new(HashMap::new()),
         secrets: Mutex::new(HashMap::new()),
+        vault_io: Mutex::new(()),
         records: Mutex::new(load_records()?),
         updates: Arc::new(Mutex::new(updater::UpdateState::Idle)),
 

@@ -20,6 +20,7 @@ enum Action {
     Minimize,
     ToggleMaximize,
     Close,
+    CloseConfirmed,
     Ready,
 }
 
@@ -31,6 +32,7 @@ fn action(message: &str) -> Option<Action> {
         "minimize" => Action::Minimize,
         "maximize" => Action::ToggleMaximize,
         "close" => Action::Close,
+        "close-confirmed" => Action::CloseConfirmed,
         "resize-n" => Action::Resize(North),
         "resize-s" => Action::Resize(South),
         "resize-e" => Action::Resize(East),
@@ -100,6 +102,7 @@ pub(super) fn run(
         .build(&window)?;
 
     let mut maximized = window.is_maximized();
+    let mut web_ui_ready = false;
     // Show only after the native WebView controller is ready.
     window.set_visible(true);
     event_loop.run_return(|event, _, flow| match event {
@@ -115,9 +118,23 @@ pub(super) fn run(
             ..
         }
         | Event::UserEvent(Action::Close) => {
-            if !has_sessions() || confirm_close(&window) {
+            let exit = if !has_sessions() {
+                true
+            } else if web_ui_ready
+                && webview
+                    .evaluate_script("window.__liteRequestWindowClose?.();")
+                    .is_ok()
+            {
+                false // Wait for the explicit confirmation event from the UI.
+            } else {
+                confirm_close(&window)
+            };
+            if exit {
                 *flow = ControlFlow::Exit;
             }
+        }
+        Event::UserEvent(Action::CloseConfirmed) if web_ui_ready => {
+            *flow = ControlFlow::Exit;
         }
         Event::WindowEvent {
             event: WindowEvent::Resized(_),
@@ -131,6 +148,7 @@ pub(super) fn run(
             }
         }
         Event::UserEvent(Action::Ready) => {
+            web_ui_ready = true;
             let _ =
                 webview.evaluate_script(&format!("window.__liteWindowMaximized?.({maximized});"));
         }

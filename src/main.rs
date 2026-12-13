@@ -364,6 +364,7 @@ fn add(a: &[String]) -> Res<()> {
             return Err(e.into());
         }
     }
+    gui::reconcile_password(&name, &p)?;
     println!("已保存 {name}（{}@{}，端口 {}）", p.user, p.host, p.port);
     Ok(())
 }
@@ -681,6 +682,7 @@ fn main_result() -> Res<ExitCode> {
         }
         "remove" => {
             let n = one(rest)?;
+            gui::forget_password(n)?;
             fs::remove_file(profile_path(n)?)?;
             println!("已移除 {n}");
         }
