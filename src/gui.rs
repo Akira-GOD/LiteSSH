@@ -16,7 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 use support::*;
+#[path = "updater.rs"]
+mod updater;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+pub use updater::run_helper as run_update_helper;
 const MAX_FILE: usize = 32 * 1024 * 1024;
 const MAX_TERMINAL: usize = 1024 * 1024;
 const MAX_SESSIONS: usize = 16;
@@ -34,15 +37,23 @@ struct Session {
     saved: Option<String>,
     encoding: String,
     auth: Arc<Mutex<AuthInfo>>,
+    allow_commands: bool,
 }
 #[derive(Default)]
 struct AuthInfo {
     connected: bool,
     problem: &'static str,
+    manual: bool,
 }
 fn auth_details(log: &str, state: &mut AuthInfo) {
     if log.lines().any(|l| {
-        l.trim_start().starts_with("Authenticated to ") || l.contains("Authentication succeeded (")
+        let clean = l
+            .trim_start()
+            .strip_prefix("debug1: ")
+            .unwrap_or(l.trim_start());
+        clean.starts_with("Authenticated to ")
+            || clean.starts_with("Authentication succeeded (")
+            || clean == "Authentication succeeded."
     }) {
         state.connected = true;
     }
@@ -75,6 +86,7 @@ struct App {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     secrets: Mutex<HashMap<String, Ask>>,
     records: Mutex<Records>,
+    updates: updater::SharedUpdate,
     stop: AtomicBool,
     alive: Mutex<Instant>,
 }
@@ -168,7 +180,7 @@ fn new_session(
             0..0,
             [
                 "-o".into(),
-                "LogLevel=VERBOSE".into(),
+                "LogLevel=DEBUG1".into(),
                 "-E".into(),
                 path.to_str()
                     .ok_or_else(|| err("日志路径不是 Unicode"))?
@@ -300,6 +312,7 @@ fn pty_command(
         closed: false,
     }));
     let auth = Arc::new(Mutex::new(AuthInfo::default()));
+    let allow_commands = log.is_some();
     if let Some(log) = log {
         let a = auth.clone();
         let o = out.clone();
@@ -308,7 +321,7 @@ fn pty_command(
                 if !a.lock().unwrap().connected {
                     if let Ok(f) = fs::File::open(&log) {
                         let mut buf = Vec::new();
-                        let _ = f.take(65536).read_to_end(&mut buf);
+                        let _ = f.take(262144).read_to_end(&mut buf);
                         auth_details(&String::from_utf8_lossy(&buf), &mut a.lock().unwrap());
                     }
                 }
@@ -350,6 +363,7 @@ fn pty_command(
         saved,
         encoding,
         auth,
+        allow_commands,
     }))
 }
 fn encode_terminal<'a>(encoding: &str, bytes: &'a [u8]) -> Res<std::borrow::Cow<'a, [u8]>> {
@@ -379,6 +393,7 @@ fn term_output(s: &Session, cursor: u64) -> Http {
     r.extra
         .push(("X-Lite-Authenticated", auth.connected.to_string()));
     r.extra.push(("X-Lite-Problem", auth.problem.into()));
+    r.extra.push(("X-Lite-Manual", auth.manual.to_string()));
     r.extra
         .push(("X-Lite-Closed", (x.closed && next == x.end).to_string()));
     r
@@ -515,6 +530,24 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
     match (is_post, path) {
         (false, "/api/profiles") => return Ok(Http::json(json!(all_profiles()?))),
         (false, "/api/live") => return Ok(ok()),
+        (false, "/api/update") => return Ok(Http::json(updater::snapshot(&app.updates))),
+        (true, "/api/update/check") => {
+            updater::begin_check(&app.updates);
+            return Ok(ok());
+        }
+        (true, "/api/update/install") => {
+            let data: Value = data(req)?;
+            if data["confirmed"] != true {
+                return Err(err("请先确认需要更新并重启。"));
+            }
+            updater::begin_download(
+                &app.updates,
+                data["version"]
+                    .as_str()
+                    .ok_or_else(|| err("缺少更新版本"))?,
+            )?;
+            return Ok(ok());
+        }
         (false, "/api/prefs") => return Ok(Http::json(read_prefs(app))),
         (true, "/api/prefs/ui") => {
             write_ui(app, data(req)?)?;
@@ -790,6 +823,20 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
                 w.flush()?;
                 return Ok(ok());
             }
+            (true, "confirm-shell") => {
+                let a: Value = data(req)?;
+                if a["confirmed"] != true || !sess.allow_commands || sess.out.lock().unwrap().closed
+                {
+                    return Err(err("只有当前仍打开的 SSH 终端可确认启用快捷命令。"));
+                }
+                let mut auth = sess.auth.lock().unwrap();
+                if !auth.connected {
+                    auth.connected = true;
+                    auth.manual = true;
+                    auth.problem = "";
+                }
+                return Ok(ok());
+            }
             (true, "command") => {
                 let a: Enter = data(req)?;
                 let line = a.command.trim_end();
@@ -944,11 +991,13 @@ pub fn start() -> Res<()> {
         sessions: Mutex::new(HashMap::new()),
         secrets: Mutex::new(HashMap::new()),
         records: Mutex::new(load_records()?),
+        updates: Arc::new(Mutex::new(updater::UpdateState::Idle)),
 
         stop: AtomicBool::new(false),
         alive: Mutex::new(Instant::now()),
     });
     let url = format!("http://{}/#{}", app.host, app.token);
+    updater::begin_check(&app.updates);
     for _ in 0..8 {
         let (a, s) = (app.clone(), server.clone());
         thread::spawn(move || {
@@ -967,6 +1016,7 @@ pub fn start() -> Res<()> {
         browser(&url)?;
     }
     while !app.stop.load(Ordering::Relaxed)
+        && !updater::exit_to_install(&app.updates)
         && app.alive.lock().unwrap().elapsed() < Duration::from_secs(180)
     {
         app.secrets

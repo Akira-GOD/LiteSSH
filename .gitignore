@@ -11,3 +11,5 @@
 .env.*
 /imported-keys/
 /runtime-logs/
+/update-checks/
+/.litessh-update-*/

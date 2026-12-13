@@ -35,3 +35,5 @@ textarea{width:100%;resize:vertical;min-height:75px;max-height:42vh;border:1px s
 [data-theme=light] dialog::backdrop{background:#23375070}[data-theme=light] #file-list.drag{background:#e6eff9}
 [data-theme=light] .state-dot.live{background:#2a765e}[data-theme=light] .state-dot.wait{background:#8f6329}[data-theme=light] .state-dot.failed{background:#ac4148}
 @media(max-width:900px){.toolbar-actions button{padding:5px 5px;font-size:11px}.topright button{padding:5px 6px;font-size:11px}.scope span{display:none}}
+
+.update-pref{display:flex;align-items:center;gap:8px;border-top:1px solid var(--line);margin-top:12px;padding-top:9px}.update-pref span{white-space:normal}#shell-ready{color:var(--blue)}

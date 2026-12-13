@@ -7,7 +7,7 @@ fn main() {
     if let Some(code) = core_app::gui::askpass_mode() {
         std::process::exit(code);
     }
-    if let Err(e) = core_app::gui::start() {
+    if let Err(e) = core_app::gui::run_update_helper().unwrap_or_else(core_app::gui::start) {
         let message = format!("LiteSSH 桌面版无法启动：{e}");
         eprintln!("{message}");
         #[cfg(windows)]

@@ -169,10 +169,12 @@ function refreshWorkspace(){
   els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="verify"?"核对指纹 · "+active.name:active.kind==="key-debug"?"密钥诊断 · "+active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
     node("span",p?.host?p.user+"@"+p.host+":"+p.port:(active?.kind==="keygen"?"本机 OpenSSH":"选择一台服务器开始")));
   $("#quick").disabled=!hasShell(active);
+  $("#quick").title=hasShell(active)?"单击即发送至当前终端":active&&!active.kind&&!active.closed?"先登录；若已有 Shell 提示符，点「已登录？」":"先打开 SSH 终端";
+  $("#shell-ready").hidden=!(active?.id&&!active.kind&&!active.closed&&!active.auth);
   $("#term-clear").disabled=!active;
   $("#term-copy").disabled=!active?.term.hasSelection();
   $("#term-disconnect").disabled=!active||active.closed;
-  $("#status-meta").textContent=active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?"已断开":"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "LiteSSH / 2.3";
+  $("#status-meta").textContent=active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?"已断开":"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "LiteSSH / 2.4";
   $("#history-open").disabled=!active||!!active.kind;
   $("#forward").disabled=!hasFileTools(active);
   $("#key-debug").disabled=!active?.saved || active.kind==="keygen" || active.kind==="verify";
@@ -259,7 +261,7 @@ async function poll(s){
     if(s.destroyed)return;
     if(bytes.length)s.term.write(s.decoder?s.decoder.decode(bytes,{stream:true}):bytes);
     if(!s.auth&&r.headers.get("X-Lite-Authenticated")==="true"){
-      s.auth=true;addLog(s,"SSH 认证成功");refreshWorkspace();
+      s.auth=true;addLog(s,r.headers.get("X-Lite-Manual")==="true"?"用户已确认在远端 Shell":"SSH 认证成功");refreshWorkspace();
     }
     const problem=r.headers.get("X-Lite-Problem");
     if(problem && problem!==s.problem){
@@ -691,6 +693,15 @@ $("#batch-close").onclick=()=>disconnectNames([...selected]);
 $("#term-copy").onclick=()=>copyText(active?.term.getSelection());
 $("#term-clear").onclick=()=>{if(active){active.term.clear();active.term.write("\x1b[2J\x1b[H");active.term.focus();note("已清屏，未修改命令历史。");}};
 $("#term-disconnect").onclick=()=>{if(active)requestClose(active);};
+$("#shell-ready").onclick=async()=>{
+  const s=active;if(!s?.id||s.kind||s.closed||s.auth)return;
+  if(!confirm("确认已经登录，并看到远端 Shell 提示符？如果终端还在问密码或主机指纹，请点取消。"))return;
+  try{
+    await api("/api/session/"+s.id+"/confirm-shell",{data:{confirmed:true}});
+    if(!s.auth){s.auth=true;addLog(s,"用户已确认在远端 Shell");}
+    refreshWorkspace();note("已为这个标签解锁快捷命令。");
+  }catch(e){note(e.message,true);}
+};
 function saveUi(next){
   return api("/api/prefs/ui",{data:next}).then(()=>{ui=next;applyUi();});
 }
@@ -711,3 +722,78 @@ $("#log-filter").onchange=renderLog;
 $("#log-clear").onclick=()=>{statusLogs.length=0;renderLog();};
 
 reloadProfiles().catch(e=>note(e.message,true));
+
+
+const updDialog=$("#update-dialog"), updText=$("#update-description"), updTitle=$("#update-title");
+let offeredVersion=null, dismissedVersion=null, updateLoading=false, updatePoll=null;
+function updateTimer(delay){
+  clearTimeout(updatePoll);
+  if(delay)updatePoll=setTimeout(()=>readUpdate(),delay);
+}
+function showUpdate(data,manual){
+  const state=$("#update-pref-state"), current="当前 v"+data.current;
+  $("#update-check").disabled=["checking","downloading","restarting"].includes(data.state);
+  switch(data.state){
+    case "idle":
+    case "checking":state.textContent=current+" · 正在检查 GitHub…";updateTimer(1300);break;
+    case "current":state.textContent=current+" · 已是最新版";updateTimer(0);break;
+    case "no_release":state.textContent=current+" · 暂无已发布的版本";updateTimer(0);break;
+    case "unsupported":state.textContent=data.error;updateTimer(0);break;
+    case "available":
+      offeredVersion=data.version;
+      state.textContent=current+" · 可更新至 v"+offeredVersion;
+      updateTimer(0);
+      if(manual||dismissedVersion!==offeredVersion){
+        updTitle.textContent="发现 LiteSSH v"+offeredVersion;
+        updText.textContent="更新将从 GitHub 下载并校验文件，随后关闭本程序的 SSH 会话并重启。保存的会话配置和本地密钥不受影响。";
+        $("#update-apply").disabled=false;$("#update-later").disabled=false;
+        $("#update-apply").hidden=false;$("#update-later").textContent="稍后";
+        if(!updDialog.open)updDialog.showModal();
+      }
+      break;
+    case "downloading":
+      state.textContent="正在下载并校验…";updTitle.textContent="正在准备更新";
+      updText.textContent="正在下载并校验文件。下载失败时，当前程序不会被替换。";
+      $("#update-apply").disabled=true;$("#update-later").disabled=true;
+      if(!updDialog.open)updDialog.showModal();
+      updateTimer(850);break;
+    case "restarting":
+      state.textContent="正在退出并安装…"; updTitle.textContent="正在更新并重启";
+      updText.textContent="当前窗口即将停止响应，更新完成后会打开新窗口。若没有自动打开，请稍等后从原目录重新启动。";
+      closing=true;updateTimer(0);
+      setTimeout(()=>window.close(),2000);break;
+    case "error":
+      state.textContent=data.error||"无法检查更新。";updateTimer(0);
+      if(updDialog.open){updTitle.textContent="更新没有完成";updText.textContent=state.textContent;$("#update-apply").hidden=true;$("#update-later").disabled=false;$("#update-later").textContent="关闭";}
+      if(manual)note(state.textContent,true);
+      break;
+  }
+}
+async function readUpdate(manual=false){
+  if(updateLoading)return;
+  updateLoading=true;
+  try{showUpdate(await api("/api/update"),manual);}
+  catch(e){if(!closing)$("#update-pref-state").textContent="目前无法读取更新状态。";}
+  finally{updateLoading=false;}
+}
+$("#update-check").onclick=async()=>{
+  try{
+    dismissedVersion=null;
+    await api("/api/update/check",{data:{}});
+    await readUpdate(true);
+  }catch(e){note(e.message,true);}
+};
+$("#update-later").onclick=()=>{dismissedVersion=offeredVersion;updDialog.close();};
+updDialog.addEventListener("cancel",e=>{
+  if($("#update-later").disabled){e.preventDefault();return;}
+  dismissedVersion=offeredVersion;
+});
+$("#update-apply").onclick=async()=>{
+  if(!offeredVersion)return;
+  $("#update-apply").disabled=true;$("#update-later").disabled=true;
+  try{
+    await api("/api/update/install",{data:{version:offeredVersion,confirmed:true}});
+    await readUpdate(true);
+  }catch(e){updText.textContent=e.message;$("#update-apply").disabled=false;$("#update-later").disabled=false;}
+};
+readUpdate();

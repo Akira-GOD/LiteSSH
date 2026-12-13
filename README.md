@@ -1,4 +1,4 @@
-# LiteSSH Desktop 2.3
+# LiteSSH Desktop 2.4
 
 Windows x64 的轻量 SSH 工作台。采用左侧连接管理、中央多标签终端、下方文件和监控的布局。无需安装 Rust。程序使用系统 OpenSSH；界面在本机 Edge 或 Chrome 的独立应用窗口中打开，没有浏览器地址栏，不需要部署网站或登录账号。
 
@@ -8,6 +8,13 @@ Windows x64 的轻量 SSH 工作台。采用左侧连接管理、中央多标签
 2. 左侧点 `＋`，例如填会话名称 `n1`、用户 `root`、你的 N1 IP、端口 `22`。保存后点连接名，在中间终端登录。
 3. 首次连接，请用可信渠道核对服务端指纹再输入 `yes`。密码可以在终端输入，也可以使用右上角的密码直连；不保存密码。不要对不认识的主机或已变化的指纹直接输入 `yes`。
 4. **远程文件和监控**使用独立后台 SSH 连接。先给服务器配置你的公钥，在连接设置填本机私钥绝对路径，或把密钥加入运行中的 ssh-agent；已确认过主机指纹后再点「刷新」或「读取状态」。只用密码可以登录终端，但这一版的文件和监控面板不会复用密码，不会弹出后台密码框。
+
+## 2.4：自动检查更新与快捷命令解锁
+
+- **版本检查：** Windows x64 程序启动后开后台线程查询本项目 GitHub Releases，不影响终端启动。「设置 → 检查更新」可以手动检查。仅识别稳定版及项目官方 Windows x64 资产。发现新版本先提示；点「稍后」不会下载。
+- **安装更新：** 只在点「更新并重启」后下载，检查 GitHub 提供的大小、Windows x64 文件头及 SHA-256。确认安装会关闭当前窗口内的 SSH 会话；替换桌面 EXE 后打开新版，保留一份旧 EXE 备份。不会修改保存的会话、密钥或其他文件，包括附带的独立命令行版。请将便携程序解压到当前用户可写的文件夹；若系统 curl 或网络不可用，可到本仓库 Releases 手动下载。
+- **快捷命令变灰：** 没有活动 SSH 标签、尚在认证或已经断开时不可用。2.4 扩展了 OpenSSH 认证日志识别。若终端已经显示远端 Shell 提示符但按钮仍灰，可点当前标签旁的「已登录？」并确认。请仅在已进入 Shell 后确认，不要在输入密码、私钥口令或核对主机指纹时确认。
+- 已在 Linux 测试更新元数据与校验和、失败回滚，以及弹窗确认逻辑；Windows 自更新的替换和重启尚未实机验证。
 
 ## 2.3：原布局上的工作台升级
 
@@ -55,4 +62,4 @@ cargo test --locked
 
 预编译包中也附带 `litessh.exe`，在 PowerShell 内执行 `.litessh.exe --help` 或 `.litessh.exe doctor`。它是命令行版，不会打开桌面界面。
 
-第三方组件：Rust portable-pty（使用 Windows ConPTY）、tiny_http、Serde、getrandom、zeroize、encoding_rs；xterm.js 与 FitAddon 的 MIT 许可证在 `source/src/ui`，Cargo.lock 记录 Rust 依赖版本。
+第三方组件：Rust portable-pty（使用 Windows ConPTY）、tiny_http、Serde、getrandom、zeroize、encoding_rs、sha2；xterm.js 与 FitAddon 的 MIT 许可证在 `source/src/ui`，Cargo.lock 记录 Rust 依赖版本。
