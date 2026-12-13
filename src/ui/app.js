@@ -122,7 +122,7 @@ function syncServerPanels(s){
   if(!hasFileTools(s)||s.overviewStarted)return;
   s.overviewStarted=true;
   listFiles(s.path,s);
-  status(s);
+  pumpStatus();
 }
 function showProfiles(){
   const needle=$("#search").value.trim().toLowerCase();
@@ -391,10 +391,12 @@ function refreshWorkspace(){
   $("#history-open").disabled=!active||!!active.kind;
   $("#forward").disabled=profiles.length===0;
   $("#key-debug").disabled=!active?.saved || active.kind==="keygen" || active.kind==="verify";
-  for(const id of ["path","up","refresh","upload","mkdir","update-stats"])$("#"+id).disabled=!hasFileTools(active);
+  for(const id of ["path","refresh","upload","mkdir"])$("#"+id).disabled=!hasFileTools(active);
+  $("#up").disabled=!canGoUp(active);
   for(const id of ["command-line","command-save","command-send"])$("#"+id).disabled=!hasShell(active);
 }
 function select(s){
+  hideFileMenu();
   if(active)active.draft=$("#command-line").value;
   active=s;
   $("#command-line").value=s?.draft||"";
@@ -530,11 +532,69 @@ let resizeTimer;
 new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(active)fit(active);},75);}).observe(els.stage);
 function join(dir,name){return (dir==="/"?"":dir.replace(/\/$/,""))+"/"+name;}
 function parent(dir){return dir.replace(/\/+$/,"").replace(/\/[^/]*$/,"")||"/";}
+function canGoUp(s){return hasFileTools(s)&&!/^\/+$/u.test(s.path);}
+function goUp(s=active){if(canGoUp(s))listFiles(s.path==="."?"..":parent(s.path),s);}
+const fileMenu=$("#file-context-menu");
+let fileMenuAnchor=null;
+function hideFileMenu(restore=false){
+  if(fileMenu.hidden)return;
+  fileMenu.hidden=true;
+  const target=fileMenuAnchor;
+  fileMenuAnchor=null;
+  fileMenu.replaceChildren();
+  if(restore&&target?.isConnected)target.focus({preventScroll:true});
+}
+function showFileMenu(event,s,entry,anchor,path){
+  if(!hasFileTools(s)||s!==active)return;
+  event.preventDefault();event.stopPropagation();
+  hideMenu();hideFileMenu();
+  fileMenuAnchor=anchor;
+  const add=(label,action,cls)=>{
+    const b=btn(label,()=>{
+      hideFileMenu(true);
+      if(hasFileTools(s))Promise.resolve().then(action).catch(e=>note(e.message,true));
+    },cls);
+    b.role="menuitem";fileMenu.append(b);
+  };
+  if(entry){
+    if(entry.dir||entry.link)add("打开",()=>listFiles(path,s));
+    if(!entry.dir)add("下载",()=>download(path,s));
+    add("重命名…",()=>rename(path,entry.name,s));
+    add("复制远程路径",()=>copyText(path));
+    add("删除…",()=>remove(path,entry.dir,s),"danger");
+  }else{
+    if(canGoUp(s))add("返回上一级",()=>goUp(s));
+    add("刷新目录",()=>listFiles(path,s));
+    add("上传文件…",()=>pickUpload(s,path));
+    add("新建目录…",()=>makeDirectory(s,path));
+  }
+  const rect=anchor.getBoundingClientRect();
+  const pointer=event.type==="contextmenu"&&(event.clientX||event.clientY);
+  const x=pointer?event.clientX:rect.left+12, y=pointer?event.clientY:rect.bottom;
+  fileMenu.hidden=false;
+  fileMenu.style.left=Math.max(5,Math.min(x,innerWidth-fileMenu.offsetWidth-6))+"px";
+  fileMenu.style.top=Math.max(5,Math.min(y,innerHeight-fileMenu.offsetHeight-6))+"px";
+  fileMenu.firstElementChild?.focus({preventScroll:true});
+}
+function fileMenuShortcut(e){return e.key==="ContextMenu"||(e.shiftKey&&e.key==="F10");}
+document.addEventListener("pointerdown",e=>{if(!fileMenu.hidden&&!fileMenu.contains(e.target))hideFileMenu();});
+fileMenu.addEventListener("keydown",e=>{
+  const items=Array.from(fileMenu.children), i=items.indexOf(document.activeElement);
+  if(e.key==="Escape"||e.key==="Tab"){e.preventDefault();hideFileMenu(true);return;}
+  const next={ArrowDown:(i+1)%items.length,ArrowUp:(i-1+items.length)%items.length,Home:0,End:items.length-1}[e.key];
+  if(next!==undefined){e.preventDefault();items[next]?.focus();}
+});
+window.addEventListener("resize",()=>hideFileMenu());
+els.files.addEventListener("scroll",()=>hideFileMenu(),{passive:true});
+els.files.addEventListener("contextmenu",e=>showFileMenu(e,active,null,els.files,active?.path));
+els.files.addEventListener("keydown",e=>{if(fileMenuShortcut(e))showFileMenu(e,active,null,els.files,active?.path);});
 function basename(p){return p.split("/").filter(Boolean).at(-1)||"download";}
 function size(n){if(n<1024)return n+" B";if(n<1048576)return (n/1024).toFixed(1)+" KiB";return (n/1048576).toFixed(1)+" MiB";}
 function when(t){return t?new Date(t*1000).toLocaleString("zh-CN",{hour12:false}):"—";}
 function renderFiles(x){
+  hideFileMenu();
   els.files.replaceChildren();
+  $("#up").disabled=!canGoUp(active);
   if(!hasFileTools(active)){els.files.append(node("p","SSH 认证成功后自动读取远程目录。","muted initial"));return;}
   if(active.filesPending)els.files.append(node("p","正在读取远程目录…","muted initial"));
   if(active.filesError)els.files.append(node("p",active.filesError,"errorline initial"));
@@ -545,9 +605,14 @@ function renderFiles(x){
   const tbl=node("table");const head=tbl.createTHead().insertRow();
   for(const t of ["名称","大小","修改时间","操作"])head.append(node("th",t));
   const body=tbl.createTBody();
+  const s=active;
   for(const f of [...x.entries].sort((a,b)=>(Number(b.dir)-Number(a.dir))||a.name.localeCompare(b.name,"zh-CN"))){
     const name=f.name, path=join(x.path,name);
     const row=body.insertRow();const c=row.insertCell();
+    row.tabIndex=0;
+    row.setAttribute("aria-haspopup","menu");
+    row.addEventListener("contextmenu",e=>showFileMenu(e,s,f,row,path));
+    row.addEventListener("keydown",e=>{if(fileMenuShortcut(e))showFileMenu(e,s,f,row,path);});
     if(f.dir||f.link){
       const b=btn((f.dir?"▰ ":"↗ ")+name,()=>listFiles(path),"file-name dir");b.title=name;c.append(b);
     }else{c.textContent=name;c.title=name;}
@@ -580,8 +645,8 @@ async function listFiles(p,s=active){
     }
   }
 }
-async function download(path) {
-  const s=active;if(!hasFileTools(s))return;
+async function download(path,s=active) {
+  if(!hasFileTools(s))return;
   note("正在下载 "+basename(path)+"…");
   try{
     const r=await request("/api/files/download",{headers:sessionHeaders(s),data:{name:s.saved||"",path}});
@@ -597,26 +662,28 @@ async function changeFile(action,data,s=active){
   try{await api("/api/files/"+action,{headers:sessionHeaders(s),data:{name:s.saved||"",...data}});await listFiles(s.path,s);}
   catch(e){if(s===active)note(e.message,true);}
 }
-async function rename(path,name){
-  const s=active;if(!hasFileTools(s))return;
+async function rename(path,name,s=active){
+  if(!hasFileTools(s))return;
   const dest=await showAppPrompt({title:"重命名",description:path,field:"新名称",initial:name,accept:"重命名"});
   if(dest===null||dest===name)return;
   if(!safeName(dest)){note("名称无效。",true);return;}
   changeFile("rename",{path,dest:join(parent(path),dest)},s);
 }
-async function remove(path,dir){
-  const s=active;if(!hasFileTools(s))return;
+async function remove(path,dir,s=active){
+  if(!hasFileTools(s))return;
   if(await showAppPrompt({title:"删除远程"+(dir?"目录":"文件")+"？",description:path+(dir?"\n只支持删除空目录。":""),accept:"删除",danger:true}))changeFile("remove",{path,dir},s);
 }
-$("#mkdir").onclick=async()=>{
-  const s=active;if(!hasFileTools(s))return;const path=s.path;
+async function makeDirectory(s,path){
+  if(!hasFileTools(s))return;
   const n=await showAppPrompt({title:"新建目录",description:"当前位置："+path,field:"目录名称",accept:"创建"});
   if(n===null)return;if(!safeName(n)){note("目录名无效。",true);return;}
   changeFile("mkdir",{path:path==="."?n:join(path,n)},s);
-};
+}
+$("#mkdir").onclick=()=>makeDirectory(active,active?.path);
 function hex(s){return Array.from(E.encode(s),b=>b.toString(16).padStart(2,"0")).join("");}
 let uploadTarget;
-$("#upload").onclick=()=>{if(hasFileTools(active)){uploadTarget={s:active,path:active.path};$("#file").click();}};
+function pickUpload(s,path){if(hasFileTools(s)){uploadTarget={s,path};$("#file").click();}}
+$("#upload").onclick=()=>pickUpload(active,active?.path);
 async function uploadOne(s,f,target=s?.path){
   if(!f||!hasFileTools(s))return;
   if(f.size>32*1024*1024){note("单文件最大 32 MiB。",true);return;}
@@ -645,9 +712,12 @@ window.addEventListener("dragover",e=>e.preventDefault());
 window.addEventListener("drop",e=>e.preventDefault());
 function renderStats(s){
   els.stats.replaceChildren();
-  const loading=hasFileTools(active)&&active.metricsPending, error=hasFileTools(active)&&active.metricsError;
+  const live=hasFileTools(active);
+  $("#stats-live").hidden=!live;
+  const loading=live&&active.metricsPending, error=live&&active.metricsError;
+  if(live)$("#stats-live").textContent=loading?"采样中":error?"等待重试":"每 10 秒自动刷新";
   if(!s){
-    els.stats.append(node("p",loading?"正在读取并采样 CPU 占用…":error||(!hasFileTools(active)?"SSH 认证成功后自动读取状态。支持 Linux / OpenWrt。":"点「读取状态」重新采样。"),"muted initial"));
+    els.stats.append(node("p",loading?"正在读取并采样 CPU 占用…":error||(!hasFileTools(active)?"SSH 认证成功后自动读取状态。支持 Linux / OpenWrt。":"等待自动采样…"),"muted initial"));
     return;
   }
   const grid=node("div",undefined,"metrics");
@@ -678,27 +748,42 @@ function renderStats(s){
   els.stats.append(grid,node("p",details,"muted stats-caption"),node("p",caption+(loading?" · 正在刷新…":error?" · 上次成功采样（刷新失败）":""),"muted stats-caption"));
   if(error)els.stats.append(node("p",error,"stats-caption stats-error"));
 }
-async function status(s=active){
-  if(!hasFileTools(s)||s.metricsPending)return;
-  s.metricsPending=true;s.metricsError=null;
+let statsRequests=0;
+function pumpStatus(){
+  if(closing||statsRequests>=2)return;
+  const now=Date.now();
+  const due=tabs.filter(s=>hasFileTools(s)&&s.overviewStarted&&!s.metricsPending&&(s.nextStatsAt||0)<=now);
+  due.sort((a,b)=>(a.nextStatsAt||0)-(b.nextStatsAt||0)||(b===active)-(a===active));
+  for(const s of due){if(statsRequests>=2)break;status(s);}
+}
+async function status(s){
+  if(!hasFileTools(s)||s.metricsPending||statsRequests>=2)return;
+  statsRequests++;
+  s.metricsPending=true;
   if(s===active)renderStats(s.stats);
   try{
     const x=await api("/api/status",{headers:sessionHeaders(s),data:{name:s.saved||""}});
     if(hasFileTools(s))s.stats={...x,sampledAt:Date.now()};
-  }catch(e){if(hasFileTools(s))s.metricsError=e.message;}
-  finally{s.metricsPending=false;if(s===active&&hasFileTools(s))renderStats(s.stats);}
+    s.metricsError=null;s.metricsFailures=0;
+  }catch(e){
+    if(hasFileTools(s))s.metricsError=e.message;
+    s.metricsFailures=Math.min(3,(s.metricsFailures||0)+1);
+  }finally{
+    s.nextStatsAt=Date.now()+Math.min(60000,10000*2**(s.metricsFailures||0));
+    s.metricsPending=false;statsRequests--;
+    if(s===active&&hasFileTools(s))renderStats(s.stats);
+  }
 }
-$("#update-stats").onclick=()=>status();
-function refreshDashboard(){if(panel==="overview"&&$("#auto-stats").checked&&!$("#panel-body").hidden)status();}
-$("#auto-stats").onchange=refreshDashboard;
-setInterval(refreshDashboard,10000);
+setInterval(pumpStatus,1000);
 $("#path").addEventListener("keydown",e=>{if(e.key==="Enter")listFiles(e.target.value);});
 $("#refresh").onclick=()=>listFiles(els.path.value);
-$("#up").onclick=()=>{if(hasFileTools(active))listFiles(active.path==="."?"..":parent(active.path));};
+$("#up").onclick=()=>goUp();
 $("#collapse").onclick=()=>{
+  hideFileMenu();
   const p=$("#panel-body"),b=$("#collapse");p.hidden=!p.hidden;b.textContent=p.hidden?"展开":"收起";b.setAttribute("aria-expanded",String(!p.hidden));
 };
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=()=>{
+  hideFileMenu();
   panel=b.dataset.panel;$("#server-overview").hidden=panel!=="overview";$("#log-panel").hidden=panel!=="log";
   if(panel==="log")renderLog();
   for(const q of document.querySelectorAll("[data-panel]"))q.classList.toggle("selected",q===b);
@@ -950,6 +1035,7 @@ setInterval(()=>{if(!closing)api("/api/live").catch(e=>note(e.message,true));},1
 const menu=$("#session-menu");
 function hideMenu(){menu.hidden=true;menuProfile=null;}
 function showMenu(p,box){
+  hideFileMenu();
   menuProfile=p;menu.replaceChildren();
   const add=(label,fn,cls)=>{const b=btn(label,()=>{hideMenu();Promise.resolve().then(fn).catch(e=>note(e.message,true));},cls);b.role="menuitem";menu.append(b);};
   add("连接",()=>openConnection(p));

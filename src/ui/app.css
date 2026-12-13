@@ -154,3 +154,10 @@ textarea{width:100%;resize:vertical;min-height:75px;max-height:42vh;border:1px s
   #stats-panel{border-left:0;border-top:1px solid var(--line)}
   #stats-panel .panel-heading{margin-top:4px}
 }
+
+.stats-heading-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.stats-heading-row .panel-heading{margin-bottom:4px}
+.monitor-pill{margin:5px 9px 2px 0;color:var(--muted);font-size:10px;white-space:nowrap}
+#file-list tbody tr:focus-visible{outline:1px solid var(--cyan);outline-offset:-1px}
+#file-context-menu .danger:hover,#file-context-menu .danger:focus-visible{color:var(--danger)}
+#file-context-menu{z-index:35}
