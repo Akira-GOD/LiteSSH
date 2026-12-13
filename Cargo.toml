@@ -1,6 +1,6 @@
 [package]
 name = "litessh"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 rust-version = "1.85"
 description = "A small profile manager for OpenSSH"
@@ -20,6 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.2"
 zeroize = "1"
+encoding_rs = "0.8"
 
 [[bin]]
 name = "litessh"

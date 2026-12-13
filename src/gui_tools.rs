@@ -141,6 +141,10 @@ struct CommandRecord {
 pub struct Records {
     keys: Vec<Key>,
     history: HashMap<String, Vec<CommandRecord>>,
+    #[serde(default)]
+    ui: UiPrefs,
+    #[serde(default)]
+    session_prefs: HashMap<String, SessionPrefs>,
 }
 fn records_path() -> Res<PathBuf> {
     Ok(profiles()?
@@ -327,7 +331,7 @@ pub fn keygen(app: &App, name: String, rows: u16, cols: u16) -> Res<Value> {
         },
         false,
     )?;
-    let s = match pty_command(cmd, dims(rows, cols), None) {
+    let s = match pty_command(cmd, dims(rows, cols), None, "utf-8".into(), None) {
         Ok(s) => s,
         Err(e) => {
             let _ = forget_key(app, &name);
@@ -520,4 +524,128 @@ pub fn import_key(app: &App, input: PasteKey) -> Res<Value> {
         return Err(e);
     }
     Ok(json!({"name":name,"path":path_text}))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPrefs {
+    pub theme: String,
+    pub font: u16,
+    pub blink: bool,
+    pub scrollback: u16,
+}
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            theme: "dark".into(),
+            font: 14,
+            blink: true,
+            scrollback: 3500,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionPrefs {
+    pub group: String,
+    pub favorite: bool,
+    pub timeout: u16,
+    pub encoding: String,
+    pub auth: String,
+}
+impl Default for SessionPrefs {
+    fn default() -> Self {
+        Self {
+            group: String::new(),
+            favorite: false,
+            timeout: 10,
+            encoding: "utf-8".into(),
+            auth: "auto".into(),
+        }
+    }
+}
+pub fn session_prefs(app: &App, name: &str) -> SessionPrefs {
+    app.records
+        .lock()
+        .unwrap()
+        .session_prefs
+        .get(name)
+        .cloned()
+        .unwrap_or_default()
+}
+pub fn read_prefs(app: &App) -> Value {
+    let r = app.records.lock().unwrap();
+    json!({"ui":r.ui,"sessions":r.session_prefs})
+}
+pub fn write_ui(app: &App, p: UiPrefs) -> Res<()> {
+    if !matches!(p.theme.as_str(), "dark" | "light")
+        || !(11..=25).contains(&p.font)
+        || p.scrollback > 15000
+    {
+        return Err(err("显示设置超出可用范围"));
+    }
+    let mut r = app.records.lock().unwrap();
+    r.ui = p;
+    persist(&r)
+}
+#[derive(Deserialize)]
+pub struct SessionChange {
+    pub names: Vec<String>,
+    pub group: Option<String>,
+    pub favorite: Option<bool>,
+    pub timeout: Option<u16>,
+    pub encoding: Option<String>,
+    pub auth: Option<String>,
+}
+pub fn update_session_prefs(app: &App, c: SessionChange) -> Res<()> {
+    if c.names.is_empty() || c.names.len() > 256 {
+        return Err(err("请选择 1–256 个已保存连接"));
+    }
+    let mut names = Vec::new();
+    for n in c.names {
+        let n = alias(&n)?;
+        load(&n)?;
+        names.push(n);
+    }
+    if let Some(s) = c.group.as_deref() {
+        plain(s)?;
+        if s.chars().count() > 40 {
+            return Err(err("分组名称最多 40 个字符"));
+        }
+    }
+    if c.timeout.is_some_and(|n| !(2..=120).contains(&n)) {
+        return Err(err("连接超时须为 2–120 秒"));
+    }
+    if c.encoding
+        .as_deref()
+        .is_some_and(|x| !matches!(x, "utf-8" | "gbk" | "big5"))
+    {
+        return Err(err("不支持所选编码"));
+    }
+    if c.auth
+        .as_deref()
+        .is_some_and(|x| !matches!(x, "auto" | "key" | "password"))
+    {
+        return Err(err("认证方式不支持"));
+    }
+    let mut r = app.records.lock().unwrap();
+    for n in names {
+        let p = r.session_prefs.entry(n).or_default();
+        if let Some(x) = c.group.as_deref() {
+            p.group = x.trim().into();
+        }
+        if let Some(x) = c.favorite {
+            p.favorite = x;
+        }
+        if let Some(x) = c.timeout {
+            p.timeout = x;
+        }
+        if let Some(x) = c.auth.as_deref() {
+            p.auth = x.into();
+        }
+        if let Some(x) = c.encoding.as_deref() {
+            p.encoding = x.into();
+        }
+    }
+    persist(&r)
 }

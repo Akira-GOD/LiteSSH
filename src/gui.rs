@@ -32,6 +32,35 @@ struct Session {
     child: Mutex<Box<dyn Child + Send + Sync>>,
     out: Arc<Mutex<Output>>,
     saved: Option<String>,
+    encoding: String,
+    auth: Arc<Mutex<AuthInfo>>,
+}
+#[derive(Default)]
+struct AuthInfo {
+    connected: bool,
+    problem: &'static str,
+}
+fn auth_details(log: &str, state: &mut AuthInfo) {
+    if log.lines().any(|l| {
+        l.trim_start().starts_with("Authenticated to ") || l.contains("Authentication succeeded (")
+    }) {
+        state.connected = true;
+    }
+    for (pattern, code) in [
+        ("Permission denied", "auth"),
+        ("Host key verification failed", "hostkey"),
+        ("REMOTE HOST IDENTIFICATION HAS CHANGED", "hostkey"),
+        ("Connection refused", "refused"),
+        ("Connection timed out", "timeout"),
+        ("Could not resolve hostname", "dns"),
+        ("Too many authentication failures", "agent"),
+        ("UNPROTECTED PRIVATE KEY FILE", "key-permission"),
+    ] {
+        if log.contains(pattern) {
+            state.problem = code;
+            break;
+        }
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -110,10 +139,46 @@ fn new_session(
     saved: Option<String>,
     ask: Option<&AskVars>,
     verify_only: bool,
+    prefs: SessionPrefs,
 ) -> Res<Arc<Session>> {
     let b = Backend::find()?;
     let mut cmd = CommandBuilder::new(b.0.join(Backend::name("ssh")));
     let mut args = managed_opts(p, "ssh")?;
+    args.splice(
+        0..0,
+        ["-o".to_owned(), format!("ConnectTimeout={}", prefs.timeout)],
+    );
+    let tracked = forward.is_none() && !verify_only;
+    let log = if tracked {
+        let dir = profiles()?
+            .parent()
+            .ok_or_else(|| err("会话目录不存在"))?
+            .join("runtime-logs");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("ssh-{}.log", random_id()?));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&path)?;
+        args.splice(
+            0..0,
+            [
+                "-o".into(),
+                "LogLevel=VERBOSE".into(),
+                "-E".into(),
+                path.to_str()
+                    .ok_or_else(|| err("日志路径不是 Unicode"))?
+                    .to_owned(),
+            ],
+        );
+        Some(path)
+    } else {
+        None
+    };
     if let Some(ask) = ask {
         let exe = env::current_exe()?;
         cmd.env("SSH_ASKPASS", exe);
@@ -137,7 +202,7 @@ fn new_session(
             "ProxyCommand=none".into(),
             "CanonicalizeHostname=no".into(),
             format!("HostName={}", p.host),
-            "ConnectTimeout=12".into(),
+            format!("ConnectTimeout={}", prefs.timeout),
             "ForwardAgent=no".into(),
         ];
         args.splice(0..0, strict.into_iter().flat_map(|v| ["-o".to_owned(), v]));
@@ -146,6 +211,19 @@ fn new_session(
         cmd.env_remove("LITESSH_ASKPASS_ID");
         cmd.env_remove("LITESSH_ASKPASS_HOST");
         cmd.env_remove("LITESSH_ASKPASS_PROMPT_VALUE");
+    }
+    if prefs.auth == "key" && ask.is_none() && !verify_only {
+        args.splice(
+            0..0,
+            [
+                "-o".into(),
+                "PreferredAuthentications=publickey".into(),
+                "-o".into(),
+                "PasswordAuthentication=no".into(),
+                "-o".into(),
+                "KbdInteractiveAuthentication=no".into(),
+            ],
+        );
     }
     if verify_only {
         let strict = [
@@ -158,7 +236,7 @@ fn new_session(
             "ProxyCommand=none".into(),
             "CanonicalizeHostname=no".into(),
             format!("HostName={}", p.host),
-            "ConnectTimeout=12".into(),
+            format!("ConnectTimeout={}", prefs.timeout),
         ];
         args.splice(0..0, strict.into_iter().flat_map(|v| ["-o".to_owned(), v]));
     }
@@ -195,10 +273,22 @@ fn new_session(
     args.extend(["--".into(), p.host.clone()]);
     cmd.args(args);
     cmd.env("TERM", "xterm-256color");
-    pty_command(cmd, size, saved)
+    let result = pty_command(cmd, size, saved, prefs.encoding, log.clone());
+    if result.is_err() {
+        if let Some(p) = log {
+            let _ = fs::remove_file(p);
+        }
+    }
+    result
 }
 
-fn pty_command(cmd: CommandBuilder, size: PtySize, saved: Option<String>) -> Res<Arc<Session>> {
+fn pty_command(
+    cmd: CommandBuilder,
+    size: PtySize,
+    saved: Option<String>,
+    encoding: String,
+    log: Option<PathBuf>,
+) -> Res<Arc<Session>> {
     let pair = native_pty_system().openpty(size)?;
     let child = pair.slave.spawn_command(cmd)?;
     drop(pair.slave);
@@ -209,6 +299,32 @@ fn pty_command(cmd: CommandBuilder, size: PtySize, saved: Option<String>) -> Res
         end: 0,
         closed: false,
     }));
+    let auth = Arc::new(Mutex::new(AuthInfo::default()));
+    if let Some(log) = log {
+        let a = auth.clone();
+        let o = out.clone();
+        thread::spawn(move || {
+            loop {
+                if !a.lock().unwrap().connected {
+                    if let Ok(f) = fs::File::open(&log) {
+                        let mut buf = Vec::new();
+                        let _ = f.take(65536).read_to_end(&mut buf);
+                        auth_details(&String::from_utf8_lossy(&buf), &mut a.lock().unwrap());
+                    }
+                }
+                if o.lock().unwrap().closed {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(125));
+            }
+            for _ in 0..5 {
+                if fs::remove_file(&log).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        });
+    }
     let o = out.clone();
     thread::spawn(move || {
         let mut tmp = [0u8; 8192];
@@ -232,7 +348,24 @@ fn pty_command(cmd: CommandBuilder, size: PtySize, saved: Option<String>) -> Res
         child: Mutex::new(child),
         out,
         saved,
+        encoding,
+        auth,
     }))
+}
+fn encode_terminal<'a>(encoding: &str, bytes: &'a [u8]) -> Res<std::borrow::Cow<'a, [u8]>> {
+    let codec = match encoding {
+        "gbk" => encoding_rs::GBK,
+        "big5" => encoding_rs::BIG5,
+        _ => return Ok(std::borrow::Cow::Borrowed(bytes)),
+    };
+    let value = std::str::from_utf8(bytes)?;
+    let (result, _, substituted) = codec.encode(value);
+    if substituted {
+        return Err(err(
+            "输入含有当前终端编码无法表示的字符，请切换 UTF-8 或删去这些字符。",
+        ));
+    }
+    Ok(result)
 }
 fn term_output(s: &Session, cursor: u64) -> Http {
     let x = s.out.lock().unwrap();
@@ -242,6 +375,10 @@ fn term_output(s: &Session, cursor: u64) -> Http {
     let next = start + off as u64 + bytes.len() as u64;
     let mut r = Http::bytes("application/octet-stream", bytes);
     r.extra.push(("X-Lite-Next", next.to_string()));
+    let auth = s.auth.lock().unwrap();
+    r.extra
+        .push(("X-Lite-Authenticated", auth.connected.to_string()));
+    r.extra.push(("X-Lite-Problem", auth.problem.into()));
     r.extra
         .push(("X-Lite-Closed", (x.closed && next == x.end).to_string()));
     r
@@ -378,6 +515,15 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
     match (is_post, path) {
         (false, "/api/profiles") => return Ok(Http::json(json!(all_profiles()?))),
         (false, "/api/live") => return Ok(ok()),
+        (false, "/api/prefs") => return Ok(Http::json(read_prefs(app))),
+        (true, "/api/prefs/ui") => {
+            write_ui(app, data(req)?)?;
+            return Ok(ok());
+        }
+        (true, "/api/prefs/sessions") => {
+            update_session_prefs(app, data(req)?)?;
+            return Ok(ok());
+        }
         (true, "/api/quit") => {
             app.stop.store(true, Ordering::Relaxed);
             return Ok(ok());
@@ -475,7 +621,15 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
                 return Err(err("最多同时打开 16 个会话"));
             }
             let id = random_id()?;
-            let s = new_session(&p, dims(a.rows, a.cols), None, None, None, true)?;
+            let s = new_session(
+                &p,
+                dims(a.rows, a.cols),
+                None,
+                None,
+                None,
+                true,
+                SessionPrefs::default(),
+            )?;
             sessions.insert(id.clone(), s);
             return Ok(Http::json(json!({"id":id,"label":p.host})));
         }
@@ -513,6 +667,11 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             }
             let id = random_id()?;
             let ask = create_ask(app, secret)?;
+            let prefs = saved
+                .as_deref()
+                .map(|n| session_prefs(app, n))
+                .unwrap_or_default();
+            let encoding = prefs.encoding.clone();
             let launch = new_session(
                 &p,
                 dims(a.rows, a.cols),
@@ -520,6 +679,7 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
                 saved.clone(),
                 Some(&ask),
                 false,
+                prefs,
             );
             let s = match launch {
                 Ok(s) => s,
@@ -530,7 +690,7 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             };
             sessions.insert(id.clone(), s);
             return Ok(Http::json(
-                json!({"id":id,"saved":saved,"label":format!("{}@{}",p.user,p.host)}),
+                json!({"id":id,"saved":saved,"label":format!("{}@{}",p.user,p.host),"encoding":encoding}),
             ));
         }
         (true, "/api/open") => {
@@ -551,6 +711,8 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             } else {
                 None
             };
+            let prefs = session_prefs(app, &n);
+            let encoding = prefs.encoding.clone();
             let s = new_session(
                 &load(&n)?,
                 dims(a.rows, a.cols),
@@ -558,9 +720,10 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
                 history_name,
                 None,
                 false,
+                prefs,
             )?;
             sessions.insert(id.clone(), s);
-            return Ok(Http::json(json!({"id":id})));
+            return Ok(Http::json(json!({"id":id,"encoding":encoding})));
         }
         (true, "/api/files/upload") => {
             let name = header(req, "X-Lite-Profile").ok_or_else(|| err("缺少会话"))?;
@@ -623,7 +786,7 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             (true, "in") => {
                 let b = body(req, 65536)?;
                 let mut w = sess.input.lock().unwrap();
-                w.write_all(&b)?;
+                w.write_all(&encode_terminal(&sess.encoding, &b)?)?;
                 w.flush()?;
                 return Ok(ok());
             }
@@ -637,9 +800,12 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
                 if sess.out.lock().unwrap().closed {
                     return Err(err("终端已断开"));
                 }
+                if !sess.auth.lock().unwrap().connected {
+                    return Err(err("等待 SSH 认证完成后再发送命令，输密码请使用终端。"));
+                }
                 {
                     let mut w = sess.input.lock().unwrap();
-                    w.write_all(line.as_bytes())?;
+                    w.write_all(&encode_terminal(&sess.encoding, line.as_bytes())?)?;
                     w.write_all(b"\r")?;
                     w.flush()?;
                 }
