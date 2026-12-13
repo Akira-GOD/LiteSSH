@@ -1,13 +1,19 @@
-# LiteSSH Desktop 2.4.2
+# LiteSSH Desktop 2.5.0
 
-Windows x64 的轻量 SSH 工作台。采用左侧连接管理、中央多标签终端、下方文件和监控的布局。无需安装 Rust。程序使用系统 OpenSSH；界面在本机 Edge 或 Chrome 的独立应用窗口中打开，没有浏览器地址栏，不需要部署网站或登录账号。
+Windows x64 的轻量 SSH 工作台。采用左侧连接管理、中央多标签终端、下方文件和监控的布局。无需安装 Rust。程序使用系统 OpenSSH；界面由 LiteSSH 自己的 Windows 窗口承载，内嵌 WebView2，不再启动 Edge 或 Chrome 的浏览器应用窗口。不需要部署网站或登录账号。
 
 ## 快速开始
 
-1. 解压整个 ZIP，双击 `LiteSSH-Desktop.exe`。需要 Windows 10/11 x64、本机安装 Edge 或 Chrome 和 OpenSSH Client。Windows「可选功能」里只需装 **OpenSSH 客户端**，不需要装服务器。
+1. 解压整个 ZIP，双击 `LiteSSH-Desktop.exe`。需要 Windows 10/11 x64、WebView2 Runtime 和 OpenSSH Client。Windows「可选功能」里只需装 **OpenSSH 客户端**，不需要装服务器。
 2. 左侧点 `＋`，例如填会话名称 `n1`、用户 `root`、你的 N1 IP、端口 `22`。保存后点连接名，在中间终端登录。
 3. 首次连接，请用可信渠道核对服务端指纹再输入 `yes`。密码可以在终端输入，也可以使用右上角的密码直连；不保存密码。不要对不认识的主机或已变化的指纹直接输入 `yes`。
 4. **远程文件和监控**使用独立后台 SSH 连接。先给服务器配置你的公钥，在连接设置填本机私钥绝对路径，或把密钥加入运行中的 ssh-agent；已确认过主机指纹后再点「刷新」或「读取状态」。只用密码可以登录终端，但这一版的文件和监控面板不会复用密码，不会弹出后台密码框。
+
+## 2.5.0：一体式 Windows 窗口
+
+- 原有左侧连接、顶部标签、中间终端和下方面板保持不变。拖动顶部标题区移动窗口，双击该区域可最大化或还原，拖动四边或四角可调整大小。
+- 右上角提供最小化、最大化／还原和关闭；有打开的 SSH 会话时，关闭会先询问。右下角检查更新、深浅主题和本机配置目录不变。
+- 不随 ZIP 打包浏览器。缺少运行库时，可安装 [Microsoft 官方 WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
 
 ## 2.4.2：右下角版本号
 
@@ -60,17 +66,19 @@ Windows x64 的轻量 SSH 工作台。采用左侧连接管理、中央多标签
 
 ## 安全与数据
 
-本地界面只监听 `127.0.0.1` 的随机端口，API 使用每次启动新生成的令牌，不开放局域网访问。SSH 配置、已知主机与认证沿用 OpenSSH；不自动上传密钥或连接数据。连接档案默认位于 `%LOCALAPPDATA%\LiteSSH\profiles`。从右上角「退出程序」可以显式关闭所有 SSH 会话。
+本地界面只监听 `127.0.0.1` 的随机端口，API 使用每次启动新生成的令牌，不开放局域网访问。SSH 配置、已知主机与认证沿用 OpenSSH；不自动上传密钥或连接数据。连接档案默认位于 `%LOCALAPPDATA%\LiteSSH\profiles`。关闭程序窗口会断开本次打开的 SSH 会话。
 
 ## 编译和命令行
 
-`source` 里包含 Rust、界面源码、Cargo.lock 和前端依赖许可。Windows 使用 Rust 1.85+（建议当前稳定版）及对应链接器，从 source 执行：
+`source` 里包含 Rust、界面源码、Cargo.lock 和前端依赖许可。Windows 使用 Rust 1.88+（建议当前稳定版）及对应链接器，从 source 执行：
 
 ```powershell
 cargo build --release --locked --bins
 cargo test --locked
 ```
 
-预编译包中也附带 `litessh.exe`，在 PowerShell 内执行 `.litessh.exe --help` 或 `.litessh.exe doctor`。它是命令行版，不会打开桌面界面。
+预编译包中也附带 `litessh.exe`，在 PowerShell 内执行 `.\litessh.exe --help` 或 `.\litessh.exe doctor`。它是命令行版，不会打开桌面界面。
 
-第三方组件：Rust portable-pty（使用 Windows ConPTY）、tiny_http、Serde、getrandom、zeroize、encoding_rs、sha2；xterm.js 与 FitAddon 的 MIT 许可证在 `source/src/ui`，Cargo.lock 记录 Rust 依赖版本。
+第三方组件：Tao 和 Wry（Windows 窗口与 WebView2）、Rust portable-pty（使用 Windows ConPTY）、tiny_http、Serde、getrandom、zeroize、encoding_rs、sha2；xterm.js 与 FitAddon 的 MIT 许可证在 `source/src/ui`，Cargo.lock 记录 Rust 依赖版本。
+
+Windows x64 便携测试包若包含 `WebView2Loader.dll`，请完整解压并保留它与桌面 EXE 在同一目录；该加载器不是 WebView2 Runtime 本体。公开发布给旧版自动升级时，应使用 `x86_64-pc-windows-msvc` 目标并核对 PE 不导入 `WebView2Loader.dll`：旧版更新器只替换一个 EXE，不能用依赖同目录 DLL 的成品做自动更新资产。

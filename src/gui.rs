@@ -16,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 use support::*;
+#[cfg(windows)]
+#[path = "native_window.rs"]
+mod native_window;
 #[path = "updater.rs"]
 mod updater;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -614,7 +617,7 @@ fn header(req: &Request, name: &str) -> Option<String> {
         .map(|h| h.value.as_str().to_owned())
 }
 fn unhex(s: &str) -> Res<String> {
-    if s.len() > 16384 || s.len() % 2 != 0 || !s.is_ascii() {
+    if s.len() > 16384 || !s.len().is_multiple_of(2) || !s.is_ascii() {
         return Err(err("路径编码错误"));
     }
     let mut out = Vec::new();
@@ -1037,41 +1040,14 @@ fn handle(app: &App, mut req: Request) {
         Http::error(404, "文件不存在").send(req);
     }
 }
+#[cfg(not(windows))]
 fn browser(url: &str) -> Res<()> {
-    if cfg!(windows) {
-        let isolated = profiles()?.parent().unwrap().join("desktop-browser");
-        fs::create_dir_all(&isolated)?;
-        for dir in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
-            if let Some(root) = env::var_os(dir) {
-                for rel in [
-                    "Microsoft/Edge/Application/msedge.exe",
-                    "Google/Chrome/Application/chrome.exe",
-                ] {
-                    let exe = PathBuf::from(&root).join(rel);
-                    if exe.is_file() {
-                        Command::new(exe)
-                            .arg(format!("--user-data-dir={}", isolated.display()))
-                            .args([
-                                "--no-first-run",
-                                "--no-default-browser-check",
-                                "--disable-extensions",
-                            ])
-                            .arg(format!("--app={url}"))
-                            .spawn()?;
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        return Err(err(
-            "未找到 Microsoft Edge 或 Chrome，请安装其中一个后重试。",
-        ));
-    }
-    if cfg!(target_os = "macos") {
-        Command::new("open").arg(url).spawn()?;
+    let opener = if cfg!(target_os = "macos") {
+        "open"
     } else {
-        Command::new("xdg-open").arg(url).spawn()?;
-    }
+        "xdg-open"
+    };
+    Command::new(opener).arg(url).spawn()?;
     Ok(())
 }
 pub use support::askpass_mode;
@@ -1108,24 +1084,45 @@ pub fn start() -> Res<()> {
             }
         });
     }
-    if env::args().any(|a| a == "--no-browser") {
-        println!("{url}");
-    } else {
-        browser(&url)?;
-    }
-    while !app.stop.load(Ordering::Relaxed)
-        && !updater::exit_to_install(&app.updates)
-        && app.alive.lock().unwrap().elapsed() < Duration::from_secs(180)
-    {
+    let keep_running = || {
+        if app.stop.load(Ordering::Relaxed) || updater::exit_to_install(&app.updates) {
+            return false;
+        }
         app.secrets
             .lock()
             .unwrap()
             .retain(|_, a| a.created.elapsed() < Duration::from_secs(35));
-        thread::sleep(Duration::from_millis(200));
+        true
+    };
+    let headless = env::args().any(|a| a == "--no-browser");
+    let result = if headless {
+        println!("{url}");
+        Ok(())
+    } else {
+        #[cfg(windows)]
+        {
+            profiles().and_then(|path| {
+                native_window::run(
+                    &url,
+                    path.with_file_name("desktop-webview"),
+                    keep_running,
+                    || !app.sessions.lock().unwrap().is_empty(),
+                )
+            })
+        }
+        #[cfg(not(windows))]
+        browser(&url)
+    };
+    // The Windows window has its own message loop. Keep the headless / Unix paths
+    // callable without a desktop and preserve their lost-browser timeout.
+    if (headless || cfg!(not(windows))) && result.is_ok() {
+        while keep_running() && app.alive.lock().unwrap().elapsed() < Duration::from_secs(180) {
+            thread::sleep(Duration::from_millis(200));
+        }
     }
     app.stop.store(true, Ordering::Relaxed);
     app.sessions.lock().unwrap().clear();
-    Ok(())
+    result
 }
 
 fn background(p: &Profile) -> Res<(Command, Vec<String>)> {

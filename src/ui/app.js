@@ -813,3 +813,47 @@ $("#update-apply").onclick=async()=>{
   }catch(e){updText.textContent=e.message;$("#update-apply").disabled=false;$("#update-later").disabled=false;}
 };
 readUpdate();
+
+// Only the embedded Windows view has the limited native window bridge.
+if (window.__litesshNativeWindow && window.ipc) {
+  const sendWindow = action => window.ipc.postMessage(action);
+  const controls = $("#window-controls");
+  const drag = $("#window-drag");
+  document.documentElement.dataset.nativeWindow = "true";
+  controls.hidden = drag.hidden = false;
+  $("#quit").hidden = true;
+  $("#window-min").onclick = () => sendWindow("minimize");
+  $("#window-max").onclick = () => sendWindow("maximize");
+  $("#window-close").onclick = () => sendWindow("close");
+  window.__liteWindowMaximized = maximized => {
+    document.documentElement.dataset.maximized = String(maximized);
+    const label = maximized ? "还原窗口" : "最大化";
+    $("#window-max").setAttribute("aria-label", label);
+    $("#window-max").title = label;
+  };
+  sendWindow("ready");
+  // Modern WebView2 supports the system caption hit-test directly, including
+  // double-click and touch. Older runtimes fall back to the native drag call.
+  if (!CSS.supports("app-region", "drag")) {
+    for (const area of [drag, $(".brand")]) {
+      area.addEventListener("mousedown", event => {
+        if (event.button === 0) {
+          event.preventDefault();
+          sendWindow(event.detail === 2 ? "maximize" : "drag");
+        }
+      });
+    }
+  }
+  for (const edge of ["n", "s", "e", "w", "ne", "nw", "se", "sw"]) {
+    const grip = node("div", undefined, "window-grip");
+    grip.dataset.edge = edge;
+    grip.setAttribute("aria-hidden", "true");
+    grip.addEventListener("pointerdown", event => {
+      if (event.button === 0) {
+        event.preventDefault();
+        sendWindow("resize-" + edge);
+      }
+    });
+    document.body.append(grip);
+  }
+}

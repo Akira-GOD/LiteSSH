@@ -39,3 +39,27 @@ textarea{width:100%;resize:vertical;min-height:75px;max-height:42vh;border:1px s
 .update-pref{display:flex;align-items:center;gap:8px;border-top:1px solid var(--line);margin-top:12px;padding-top:9px}.update-pref span{white-space:normal}
 
 .status-end{display:flex;align-items:center;gap:9px;white-space:nowrap}.status-end button{padding:1px 6px;border:1px solid transparent;background:transparent;font:11px var(--mono);color:var(--cyan)}.status-end button:hover:not(:disabled){border-color:var(--line);text-decoration:underline}.status-end button[aria-busy=true]{opacity:.7}@media(max-width:530px){.status-end #status-meta{display:none}}
+
+/* Embedded Windows titlebar: reuse the existing header, without adding a row. */
+[data-native-window] .top{justify-content:flex-start;padding:0 5px 0 18px;gap:8px}
+[data-native-window] .brand{flex-shrink:0;user-select:none;app-region:drag}
+#window-drag{flex:1;min-width:28px;height:100%;user-select:none;app-region:drag}
+#window-controls{display:flex;align-items:stretch;align-self:stretch;flex-shrink:0}
+#window-controls button{display:grid;place-items:center;width:42px;padding:0;background:transparent;border:0;border-radius:0}
+#window-controls button:hover{background:var(--surface)}
+#window-controls button:focus-visible{outline-offset:-3px}
+#window-controls #window-close:hover{background:#ba3345;color:white}
+#window-controls svg{fill:none;stroke:currentColor;stroke-width:1.2;pointer-events:none}
+.win-restore-icon,[data-maximized=true] .win-max-icon,[data-maximized=true] .window-grip{display:none}
+[data-maximized=true] .win-restore-icon{display:inline}
+.window-grip{position:fixed;z-index:30;touch-action:none}
+.window-grip[data-edge=n],.window-grip[data-edge=s]{height:5px;left:11px;right:11px;cursor:ns-resize}
+.window-grip[data-edge=n]{top:0}.window-grip[data-edge=s]{bottom:0}
+.window-grip[data-edge=e],.window-grip[data-edge=w]{width:5px;top:11px;bottom:11px;cursor:ew-resize}
+.window-grip[data-edge=e]{right:0}.window-grip[data-edge=w]{left:0}
+.window-grip:is([data-edge=ne],[data-edge=nw],[data-edge=se],[data-edge=sw]){width:11px;height:11px}
+.window-grip[data-edge=ne]{top:0;right:0;cursor:nesw-resize}
+.window-grip[data-edge=nw]{top:0;left:0;cursor:nwse-resize}
+.window-grip[data-edge=se]{bottom:0;right:0;cursor:nwse-resize}
+.window-grip[data-edge=sw]{bottom:0;left:0;cursor:nesw-resize}
+@media(max-width:850px){[data-native-window] .brand div>span,[data-native-window] .local-pill{display:none}}

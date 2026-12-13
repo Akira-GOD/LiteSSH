@@ -1,8 +1,8 @@
 [package]
 name = "litessh"
-version = "2.4.2"
+version = "2.5.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "A small profile manager for OpenSSH"
 
 [profile.release]
@@ -30,3 +30,8 @@ path = "src/main.rs"
 [[bin]]
 name = "litessh-desktop"
 path = "src/desktop.rs"
+
+
+[target.'cfg(windows)'.dependencies]
+tao = { version = "0.32", default-features = false, features = ["rwh_06"] }
+wry = { version = "0.51", default-features = false }
