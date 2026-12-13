@@ -1,0 +1,11 @@
+/target/
+/desktop-browser/
+/generated-keys/
+/profiles/
+/desktop-records.json
+*.profile
+*.pem
+*.ppk
+*.key
+.env
+.env.*

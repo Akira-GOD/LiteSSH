@@ -1,0 +1,462 @@
+"use strict";
+const $ = s => document.querySelector(s);
+const token=location.hash.slice(1)||sessionStorage.getItem("litessh-token");
+if(location.hash && token){sessionStorage.setItem("litessh-token",token); history.replaceState(null,"","/");}
+const E=new TextEncoder();
+let profiles=[], tabs=[], active=null, panel="files", editing=null, epoch=0, statsBusy=false, closing=false;
+const els={profiles:$("#profiles"),tabs:$("#tabs"),welcome:$("#welcome"),stage:$("#terminal-stage"),scope:$("#scope"),path:$("#path"),files:$("#file-list"),stats:$("#stats-list")};
+function node(tag,value,cls){const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n;}
+function btn(label,fn,cls){const b=node("button",label,cls);b.type="button";b.addEventListener("click",fn);return b;}
+function note(s,err=false){const n=$("#note");n.textContent=s;n.title=s;n.classList.toggle("is-error",err);}
+async function request(path, opts={}){
+  const headers={"X-Lite-Token":token||"",...(opts.headers||{})};
+  const options={method:opts.method||"GET",headers,cache:"no-store"};
+  if(opts.data!==undefined){options.method="POST";headers["Content-Type"]="application/json";options.body=JSON.stringify(opts.data);}
+  if(opts.body!==undefined){options.method="POST";options.body=opts.body;}
+  const r=await fetch(path,options);
+  if(!r.ok){let text;try{text=(await r.json()).error;}catch{}throw new Error(text||"请求失败（"+r.status+"）");}
+  return r;
+}
+async function api(path,opts){return (await request(path,opts)).json();}
+function profileOf(s){return profiles.find(x=>x.name===s?.saved)||s?.profile;}
+function hasShell(s){return !!s&&!s.kind&&!s.closed&&!!s.id;}
+function hasFileTools(s){return !!s&&!s.kind&&!!s.saved;}
+function showProfiles(){
+  const needle=$("#search").value.trim().toLowerCase();
+  els.profiles.replaceChildren();
+  for(const p of profiles.filter(x=>(x.name+" "+x.host+" "+x.user).toLowerCase().includes(needle))){
+    const item=node("div",undefined,"profile-row");
+    const open=btn("",()=>openTab(p),"profile-main");
+    open.classList.toggle("active",active?.name===p.name);
+    const txt=node("span",undefined,"txt");
+    txt.append(node("b",p.name),node("small",p.user+"@"+p.host+":"+p.port));
+    open.append(node("span","▣","server-icon"),txt);
+    open.title="打开 "+p.name;const edit=btn("⋯",()=>openProfile(p),"edit");edit.title="编辑 "+p.name;
+    item.append(open,edit);els.profiles.append(item);
+  }
+  if(!els.profiles.childElementCount)els.profiles.append(node("p",needle?"没有匹配的连接":"还没有连接。点击右上角 + 新建。","empty-side"));
+}
+async function reloadProfiles(){profiles=await api("/api/profiles");showProfiles();}
+async function openProfile(p){
+  if(p && tabs.some(s=>s.name===p.name)){note("请先关闭此连接的所有标签，再修改或删除连接。",true);return;}
+  editing=p?.name||null;
+  const form=$("#profile-form");
+  form.reset();$("#profile-title").textContent=p?"编辑连接":"新建连接";
+  $("#profile-error").textContent="";
+  form.elements.name.readOnly=!!p;
+  form.querySelector(".delete-profile")?.remove();
+  if(p){
+    for(const name of ["name","user","host","port","key","jump","keep"])form.elements[name].value=p[name];
+    const del=btn("删除连接",async()=>{
+      if(!confirm("删除保存的连接 "+p.name+"？不会删除密钥。"))return;
+      try{await api("/api/profile/remove",{data:{name:p.name}});$("#profile-dialog").close();await reloadProfiles(); note("已删除连接 "+p.name);}
+      catch(e){$("#profile-error").textContent=e.message;}
+    },"delete-profile");
+    form.querySelector(".dialog-end").prepend(del);
+  }
+  const ref=form.elements.keyref;ref.replaceChildren(new Option("手动填写路径",""));
+  try{for(const k of await api("/api/keys"))if(k.ready)ref.append(new Option(k.name,k.path));ref.value=[...ref.options].some(o=>o.value===form.elements.key.value)?form.elements.key.value:"";}catch{}
+  $("#profile-dialog").showModal();
+}
+$("#profile-form").addEventListener("submit",async e=>{
+  if(e.submitter?.value!=="save")return;
+  e.preventDefault();const b=e.submitter;b.disabled=true;
+  const d=Object.fromEntries(new FormData(e.target).entries());
+  delete d.keyref;d.port=+d.port;d.keep=+d.keep;d.replace=!!editing;
+  for(const k of ["name","user","host","key","jump"])d[k]=d[k].trim();
+  try{await api("/api/profile",{data:d});$("#profile-dialog").close();await reloadProfiles();note("已保存连接 "+d.name);}
+  catch(ex){$("#profile-error").textContent=ex.message;}finally{b.disabled=false;}
+});
+
+function showTabs(){
+  els.tabs.replaceChildren();
+  if(!tabs.length){els.tabs.append(node("span","终端标签将在此显示","empty-tabs"));return;}
+  for(const s of tabs){
+    const holder=node("div",undefined,"tab"+(s===active?" active":""));
+    const o=btn((s.kind?"⇆ ":"›_ ")+s.name+(s.closed?" · 已断开":""),()=>select(s),"tab-open");
+    o.role="tab";o.setAttribute("aria-selected",String(s===active));o.title=s.name;
+    const c=btn("×",()=>close(s),"tab-close");c.title="关闭 "+s.name;
+    holder.append(o,c);els.tabs.append(holder);
+  }
+}
+function refreshWorkspace(){
+  showProfiles();showTabs();
+  const p=profileOf(active);
+  els.welcome.hidden=!!active;
+  for(const s of tabs)s.element.hidden=active!==s;
+  els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="verify"?"核对指纹 · "+active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
+    node("span",p?.host?p.user+"@"+p.host+":"+p.port:(active?.kind==="keygen"?"本机 OpenSSH":"选择一台服务器开始")));
+  $("#quick").disabled=!hasShell(active);
+  $("#history-open").disabled=!active||!!active.kind;
+  $("#forward").disabled=!hasFileTools(active);
+  for(const id of ["path","up","refresh","upload","mkdir","update-stats"])$("#"+id).disabled=!hasFileTools(active);
+  for(const id of ["command-line","command-save","command-send"])$("#"+id).disabled=!hasShell(active);
+}
+function select(s){
+  if(active)active.draft=$("#command-line").value;
+  active=s;
+  $("#command-line").value=s?.draft||"";
+  epoch++;
+  refreshWorkspace();
+  if(s){
+    els.path.value=s.path;
+    if(hasFileTools(s)){renderFiles(s.files);renderStats(s.stats);}
+    else {renderFiles(null);renderStats(null);}
+    requestAnimationFrame(()=>{if(active===s)fit(s,true);});
+  }else{renderFiles(null);renderStats(null);}
+}
+function fit(s,focus=false){
+  if(s!==active)return;
+  try{
+    s.fit.fit();
+    if(focus)s.term.focus();
+    if(s.id&&!s.closed){
+      const size=s.term.rows+":"+s.term.cols;
+      if(size!==s.lastSize){
+        s.lastSize=size;
+        api("/api/session/"+s.id+"/size",{data:{rows:s.term.rows,cols:s.term.cols}}).catch(()=>{});
+      }
+    }
+  }catch{}
+}
+function queueInput(s,text){
+  if(s.closed||s.destroyed||!s.id)return;
+  const bytes=E.encode(text);
+  s.send=s.send.then(async()=>{
+    for(let i=0;i<bytes.length&&!s.destroyed;i+=32768){
+      await api("/api/session/"+s.id+"/in",{body:bytes.subarray(i,i+32768)});
+    }
+  }).catch(e=>note(e.message,true));
+}
+async function openTab(p,forward={},custom=null){
+  if(tabs.length>=16){note("最多打开 16 个标签。",true);return;}
+  const term=new Terminal({fontFamily:"'Cascadia Mono', Consolas, monospace",fontSize:14,lineHeight:1.12,
+    cursorBlink:true,scrollback:3500,allowProposedApi:false, theme:{background:"#0d1319",foreground:"#d0e0eb",cursor:"#60d6cc",selectionBackground:"#325663"}});
+  const addon=new FitAddon.FitAddon();term.loadAddon(addon);
+  const element=node("div",undefined,"term");els.stage.append(element);term.open(element);
+  const s={name:p.name,profile:p,saved:custom?null:p.name,element,term,fit:addon,path:".",files:null,stats:null,id:null,cursor:0,closed:false,destroyed:false,kind:forward.kind||custom?.kind||"",send:Promise.resolve(),ephemeralHistory:[],draft:""};
+  tabs.push(s);select(s);fit(s);
+  term.onData(text=>queueInput(s,text));
+  term.attachCustomKeyEventHandler(e=>{
+    if(e.type!=="keydown")return true;
+    if(e.ctrlKey&&e.shiftKey&&e.code==="KeyC"){const x=term.getSelection();if(x)navigator.clipboard.writeText(x).catch(()=>note("剪贴板不可用，请用右键复制。",true));return false;}
+    if(e.ctrlKey&&e.shiftKey&&e.code==="KeyV"){navigator.clipboard.readText().then(t=>term.paste(t)).catch(()=>note("请用系统粘贴快捷键。",true));return false;}
+    return true;
+  });
+  try{
+    const x=await (custom?custom.request(term.rows,term.cols):api("/api/open",{data:{name:p.name,rows:term.rows,cols:term.cols,kind:forward.kind||"",spec:forward.spec||""}}));
+    s.id=x.id;if(custom)s.saved=x.saved||null;if(x.label)s.name=x.label;
+    refreshWorkspace();
+    if(s.destroyed){await api("/api/session/"+s.id+"/close",{data:{}});return;}
+    note(s.kind==="keygen"?"请在本地终端为新密钥设置口令。":s.kind==="verify"?"请对照可信的服务器指纹后再确认。":s.kind?"转发进程已启动；状态以终端输出为准。":"SSH 进程已启动；认证状态以终端输出为准。");
+    if(!s.kind)term.writeln(custom?"LiteSSH · 密码仅用于这次验证；未受信任的主机请先核对指纹。":"LiteSSH · 正在发起 SSH 连接");
+    else if(s.kind==="keygen")term.writeln("LiteSSH · 本地 ssh-keygen（不是远端服务器）。");
+    else if(s.kind==="verify")term.writeln("请通过可信来源核对指纹，匹配再输入 yes。只检查指纹，不会进行密码登录；之后出现 Permission denied 是正常的。");
+    else term.writeln("LiteSSH · 转发进程已启动（Ctrl+C 停止）");
+    fit(s,active===s);poll(s);
+  }catch(e){s.closed=true;if(!s.destroyed){term.writeln("无法启动: "+e.message);showTabs();note(e.message,true);}}
+}
+async function poll(s){
+  if(s.destroyed||s.closed||closing)return;
+  try{
+    const r=await request("/api/session/"+s.id+"/out?from="+s.cursor);
+    s.cursor=Number(r.headers.get("X-Lite-Next"))||s.cursor;
+    const bytes=new Uint8Array(await r.arrayBuffer());
+    if(s.destroyed)return;
+    if(bytes.length)s.term.write(bytes);
+    if(r.headers.get("X-Lite-Closed")==="true"){
+      s.closed=true;s.term.writeln(s.kind==="keygen"?"\r\n[密钥任务已结束，请回管理器检查]":"\r\n[连接已关闭]");refreshWorkspace();return;
+    }
+    setTimeout(()=>poll(s),s===active?48:260);
+  }catch(e){
+    if(!s.destroyed&&!closing){s.closed=true; s.term.writeln("\r\n["+e.message+"]");refreshWorkspace();note(e.message,true);}
+  }
+}
+function close(s){
+  const ix=tabs.indexOf(s);
+  if(ix<0)return;
+  tabs.splice(ix,1);s.destroyed=true;
+  if(s.id)api("/api/session/"+s.id+"/close",{data:{}}).catch(e=>note(e.message,true));
+  s.term.dispose();s.element.remove();
+  if(active===s)select(tabs[Math.min(ix,tabs.length-1)]||null);else showTabs();
+}
+let resizeTimer;
+new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(active)fit(active);},75);}).observe(els.stage);
+function join(dir,name){return (dir==="/"?"":dir.replace(/\/$/,""))+"/"+name;}
+function parent(dir){return dir.replace(/\/+$/,"").replace(/\/[^/]*$/,"")||"/";}
+function basename(p){return p.split("/").filter(Boolean).at(-1)||"download";}
+function size(n){if(n<1024)return n+" B";if(n<1048576)return (n/1024).toFixed(1)+" KiB";return (n/1048576).toFixed(1)+" MiB";}
+function when(t){return t?new Date(t*1000).toLocaleString("zh-CN",{hour12:false}):"—";}
+function renderFiles(x){
+  els.files.replaceChildren();
+  if(!x){els.files.append(node("p",hasFileTools(active)?"点「刷新」读取当前目录。文件面板使用密钥或 ssh-agent。":active&&!active.kind?"临时密码连接只开放终端；文件面板请使用已保存的密钥连接。":"打开 SSH 标签后，可刷新此处浏览远程文件。","muted initial"));return;}
+  const tbl=node("table");const head=tbl.createTHead().insertRow();
+  for(const t of ["名称","大小","修改时间","操作"])head.append(node("th",t));
+  const body=tbl.createTBody();
+  for(const f of [...x.entries].sort((a,b)=>(Number(b.dir)-Number(a.dir))||a.name.localeCompare(b.name,"zh-CN"))){
+    const name=f.name, path=join(x.path,name);
+    const row=body.insertRow();const c=row.insertCell();
+    if(f.dir||f.link){
+      const b=btn((f.dir?"▰ ":"↗ ")+name,()=>listFiles(path),"file-name dir");b.title=name;c.append(b);
+    }else{c.textContent=name;c.title=name;}
+    row.insertCell().textContent=f.dir?"—":size(f.size);
+    row.insertCell().textContent=when(f.mtime);
+    const act=row.insertCell();
+    if(!f.dir)act.append(btn("下载",()=>download(path)));
+    act.append(btn("改名",()=>rename(path,name)));
+    act.append(btn("删除",()=>remove(path,f.dir)));
+  }
+  els.files.append(tbl);
+  if(!x.entries.length)els.files.append(node("p","此目录为空。","muted initial"));
+  if(x.truncated)els.files.append(node("p","目录较大：最多显示约 2,000 项。","muted initial"));
+}
+async function listFiles(p){
+  const s=active;if(!hasFileTools(s))return;
+  const k=++epoch;note("正在读取远程目录…");
+  try{
+    const x=await api("/api/files/list",{data:{name:s.saved,path:p||"."}});
+    if(s!==active||k!==epoch)return;
+    s.path=x.path;s.files=x;els.path.value=x.path;renderFiles(x);note("已读取 "+x.entries.length+" 项");
+  }catch(e){if(s===active&&k===epoch)note(e.message,true);}
+}
+async function download(path) {
+  const s=active;if(!s)return;
+  note("正在下载 "+basename(path)+"…");
+  try{
+    const r=await request("/api/files/download",{data:{name:s.saved,path}});
+    const href=URL.createObjectURL(await r.blob());const a=node("a");a.href=href;a.download=basename(path);document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),20000);
+    note("已交给下载管理器："+basename(path));
+  }catch(e){note(e.message,true);}
+}
+function safeName(s){return !!s&&!s.includes("/")&&!s.includes("\\")&&![".",".."].includes(s)&&!/[\x00-\x1f\x7f]/.test(s);}
+async function changeFile(action,data){
+  const s=active;if(!s)return;
+  try{await api("/api/files/"+action,{data:{name:s.saved,...data}});if(active===s)await listFiles(s.path);}
+  catch(e){note(e.message,true);}
+}
+function rename(path,name){
+  const dest=prompt("新名称：",name);
+  if(dest===null||dest===name)return;
+  if(!safeName(dest)){note("名称无效。",true);return;}
+  changeFile("rename",{path,dest:join(parent(path),dest)});
+}
+function remove(path,dir){if(confirm("确认删除远端 "+path+"？"+(dir?"只支持删除空目录。":"")))changeFile("remove",{path,dir});}
+$("#mkdir").onclick=()=>{
+  const n=prompt("新目录名称：");if(n===null)return;if(!safeName(n)){note("目录名无效。",true);return;}
+  changeFile("mkdir",{path:active.path==="."?n:join(active.path,n)});
+};
+function hex(s){return Array.from(E.encode(s),b=>b.toString(16).padStart(2,"0")).join("");}
+$("#upload").onclick=()=>$("#file").click();
+async function uploadOne(s,f){
+  if(!f||!s)return;
+  if(f.size>32*1024*1024){note("单文件最大 32 MiB。",true);return;}
+  if(!safeName(f.name)){note("文件名无效。",true);return;}
+  const path=s.path==="."?f.name:join(s.path,f.name);
+  try{
+    note("正在上传 "+f.name+"…");
+    await api("/api/files/upload",{body:f,headers:{"X-Lite-Profile":s.saved,"X-Lite-Path":hex(path)}});
+    if(active===s)await listFiles(s.path);
+    note("上传成功："+f.name);
+  }catch(ex){note(ex.message,true);}
+}
+$("#file").onchange=e=>{const f=e.target.files[0];e.target.value="";uploadOne(active,f);};
+els.files.addEventListener("dragover",e=>{if(active&&!active.kind&&active.files){e.preventDefault();e.dataTransfer.dropEffect="copy";els.files.classList.add("drag");}});
+els.files.addEventListener("dragleave",()=>els.files.classList.remove("drag"));
+els.files.addEventListener("drop",e=>{
+  e.preventDefault();els.files.classList.remove("drag");
+  const s=active, files=e.dataTransfer.files;
+  if(!s||s.kind||!s.files)return;
+  if(files.length!==1){note("请一次拖入一个文件。",true);return;}
+  if(confirm("将 "+files[0].name+" 上传到 "+s.name+":"+s.path+"？"))uploadOne(s,files[0]);
+});
+window.addEventListener("dragover",e=>e.preventDefault());
+window.addEventListener("drop",e=>e.preventDefault());
+function renderStats(s){
+  els.stats.replaceChildren();
+  if(!s){els.stats.append(node("p","点击「读取状态」。支持 Linux / OpenWrt；负载是最近 1 分钟的平均值。","muted initial"));return;}
+  const grid=node("div",undefined,"metrics");
+  const mem=s.memory_total?Math.max(0,Math.min(100,Math.round((1-s.memory_available/s.memory_total)*100)))+"%":"—";
+  const uptime=s.uptime?Math.floor(s.uptime/3600)+"h "+Math.floor(s.uptime%3600/60)+"m":"—";
+  const cpu = typeof s.cpu==="number" ? s.cpu.toFixed(1)+"%" : "—";
+  const network = typeof s.rx==="number" ? "↓"+size(s.rx)+"/s ↑"+size(s.tx)+"/s" : "—";
+  for(const [label,val] of [["CPU 占用",cpu],["系统负载 · 1m",s.load],["内存占用",mem],["根分区用量",s.disk],["连续运行",uptime],["网络 · 约 1 秒",network]]){
+    const cell=node("div",undefined,"metric");cell.append(node("span",label,"label"),node("b",val||"—"));grid.append(cell);
+  }
+  els.stats.append(grid,node("p",(s.host||"远程主机")+" · "+new Date().toLocaleTimeString("zh-CN"),"muted stats-caption"));
+}
+async function status(){
+  const s=active;if(!hasFileTools(s)||statsBusy)return;statsBusy=true;
+  try{
+    const x=await api("/api/status",{data:{name:s.saved}});
+    s.stats=x;if(s===active)renderStats(x);note("服务器状态已更新。");
+  }catch(e){if(s===active)note(e.message,true);}
+  finally{statsBusy=false;}
+}
+$("#update-stats").onclick=status;
+setInterval(()=>{if(panel==="stats"&&$("#auto-stats").checked&&!$("#panel-body").hidden)status();},10000);
+$("#path").addEventListener("keydown",e=>{if(e.key==="Enter")listFiles(e.target.value);});
+$("#refresh").onclick=()=>listFiles(els.path.value);
+$("#up").onclick=()=>listFiles(active.path==="."?"..":parent(active.path));
+$("#collapse").onclick=()=>{
+  const p=$("#panel-body"),b=$("#collapse");p.hidden=!p.hidden;b.textContent=p.hidden?"展开":"收起";b.setAttribute("aria-expanded",String(!p.hidden));
+};
+for(const b of document.querySelectorAll("[data-panel]"))b.onclick=()=>{
+  panel=b.dataset.panel;$("#files-panel").hidden=panel!=="files";$("#stats-panel").hidden=panel!=="stats";
+  for(const q of document.querySelectorAll("[data-panel]"))q.classList.toggle("selected",q===b);
+};
+$("#search").oninput=showProfiles;
+$("#new").onclick=$("#start").onclick=()=>openProfile();
+$("#forward").onclick=()=>{if(active){$("#tunnel-form").reset();$("#tunnel-dialog").showModal();}};
+$("#tunnel-form").addEventListener("submit",e=>{
+  if(e.submitter?.value!=="open")return;
+  e.preventDefault();const p=profileOf(active);const d=Object.fromEntries(new FormData(e.target).entries());
+  if(p){$("#tunnel-dialog").close();openTab(p,d);}
+});
+$("#quick").onclick=()=>$("#quick-dialog").showModal();
+$("#quick-close").onclick=()=>$("#quick-dialog").close();
+for(const [label,cmd] of [["磁盘空间","df -h"],["系统运行时间","uptime"],["内存","free -m"],["实时进程","top"],["OpenWrt 设备信息","ubus call system board"]]){
+  $("#quick-commands").append(btn(label+"  /  "+cmd,()=>{if(active){$("#quick-dialog").close();$("#command-line").value=cmd;$("#command-line").focus();}},"quick-option"));
+}
+$("#profile-form").elements.keyref.onchange=e=>{if(e.target.value)$("#profile-form").elements.key.value=e.target.value;};
+const passForm=$("#password-form"), passDialog=$("#password-dialog");
+let lastDirect=null;
+function passPreset(){
+  const p=profiles.find(x=>x.name===$("#password-profile").value);
+  if(p){passForm.elements.host.value=p.host;passForm.elements.user.value=p.user;passForm.elements.port.value=p.port;}
+}
+$("#password-profile").onchange=passPreset;
+$("#password-open").onclick=()=>{
+  passForm.reset();
+  const sel=$("#password-profile");sel.replaceChildren(new Option("临时连接，不保存地址",""));
+  for(const p of profiles)if(!p.jump)sel.append(new Option(p.name+" · "+p.user+"@"+p.host,p.name));
+  if(active?.saved&&[...sel.options].some(o=>o.value===active.saved)){sel.value=active.saved;passPreset();}
+  else if(lastDirect){passForm.elements.host.value=lastDirect.host;passForm.elements.user.value=lastDirect.user;passForm.elements.port.value=lastDirect.port;}
+  passDialog.showModal();
+};
+passDialog.addEventListener("close",()=>{passForm.elements.password.value="";});
+passForm.addEventListener("submit",e=>{
+  if(e.submitter?.value!=="connect")return;
+  e.preventDefault();
+  const d={name:$("#password-profile").value,user:passForm.elements.user.value.trim(),host:passForm.elements.host.value.trim(),port:+passForm.elements.port.value,password:passForm.elements.password.value};
+  passForm.elements.password.value="";passDialog.close();
+  if(tabs.length>=16){d.password="";note("最多打开 16 个标签。",true);return;}
+  const p={name:d.name||d.host,user:d.user,host:d.host,port:d.port};
+  lastDirect=p;
+  openTab(p,{},{
+    request(rows,cols){
+      const pending=api("/api/password",{data:{...d,rows,cols}});
+      d.password="";
+      return pending;
+    }
+  });
+});
+$("#verify-host").onclick=()=>{
+  for(const k of ["host","user","port"])if(!passForm.elements[k].reportValidity())return;
+  const user=passForm.elements.user.value.trim(), host=passForm.elements.host.value.trim(), port=+passForm.elements.port.value;
+  const p={name:host,user,host,port};lastDirect=p;passDialog.close();
+  openTab(p,{},{
+    kind:"verify", request:(rows,cols)=>api("/api/verify-host",{data:{user,host,port,password:"",rows,cols}})
+  });
+};
+const keyDialog=$("#keys-dialog"),keyError=$("#key-error");
+async function refreshKeys(){
+  const list=$("#keys-list");list.replaceChildren();
+  const keys=await api("/api/keys");
+  if(!keys.length)list.append(node("p","尚未登记密钥。","muted initial"));
+  for(const k of keys){
+    const row=node("div",undefined,"record-row"), text=node("div",undefined,"record-main");
+    text.append(node("strong",k.name+(k.ready?"":" · 未就绪")),node("small",k.path));row.append(text);
+    if(k.public)row.append(btn("复制公钥",async()=>{
+      try{
+        const r=await api("/api/keys/public",{data:{name:k.name}});
+        if(navigator.clipboard){try{await navigator.clipboard.writeText(r.public);note("公钥已复制");return;}catch{}}
+        prompt("复制下方 SSH 公钥：",r.public);
+      }catch(e){keyError.textContent=e.message;}
+    }));
+    row.append(btn("移除引用",async()=>{
+      if(!confirm("移除「"+k.name+"」的引用？磁盘上的文件会保留。"))return;
+      try{await api("/api/keys/remove",{data:{name:k.name}});await refreshKeys();}catch(e){keyError.textContent=e.message;}
+    }));
+    list.append(row);
+  }
+}
+$("#keys-open").onclick=()=>{keyError.textContent="";keyDialog.showModal();refreshKeys().catch(e=>keyError.textContent=e.message);};
+$("#keys-close").onclick=()=>keyDialog.close();
+$("#key-add").addEventListener("submit",async e=>{
+  e.preventDefault();keyError.textContent="";
+  try{await api("/api/keys/add",{data:Object.fromEntries(new FormData(e.target))});e.target.reset();await refreshKeys();}catch(x){keyError.textContent=x.message;}
+});
+$("#key-gen").addEventListener("submit",e=>{
+  e.preventDefault();
+  const name=new FormData(e.target).get("name");
+  e.target.reset();keyDialog.close();
+  openTab({name},{},{kind:"keygen",request:(rows,cols)=>api("/api/keys/generate",{data:{name,rows,cols}})});
+});
+const cmd=$("#command-line"),historyDialog=$("#history-dialog");
+let selectedHistory=null,historyRows=[];
+$("#command-form").addEventListener("submit",e=>{
+  e.preventDefault();const s=active,command=cmd.value.trimEnd(),save=$("#command-save").checked;
+  if(!hasShell(s)||!command.trim())return;
+  if(/[\x00-\x1f\x7f]/.test(command)){note("只接受单行命令。",true);return;}
+  cmd.value="";s.draft="";
+  s.send=s.send.then(async()=>{
+    if(s.destroyed)return;
+    const res=await api("/api/session/"+s.id+"/command",{data:{command,save}});
+    if(save&&!s.saved){
+      if(s.ephemeralHistory[0]?.command!==command)s.ephemeralHistory.unshift({command,at:Date.now()/1000});
+      s.ephemeralHistory=s.ephemeralHistory.slice(0,100);
+    }
+    if(s===active)s.term.focus();
+    note(res.warning?"命令已发送，历史保存失败："+res.warning:save?"命令已发送并记入历史。":"命令已发送，未记录。",!!res.warning);
+  }).catch(e=>{if(active===s&&!cmd.value)cmd.value=command;note(e.message,true);});
+});
+function showHistoryRows(){
+  const list=$("#history-list"), filter=$("#history-filter").value.trim().toLowerCase();
+  list.replaceChildren();
+  historyRows.forEach((item,index)=>{
+    if(filter&&!item.command.toLowerCase().includes(filter))return;
+    const row=node("div",undefined,"record-row"), text=node("div",undefined,"record-main");
+    text.append(node("code",item.command),node("small",new Date(item.at*1000).toLocaleString("zh-CN")));
+    row.append(text,btn("填入",()=>{
+      if(selectedHistory&&tabs.includes(selectedHistory)&&!selectedHistory.closed){select(selectedHistory);cmd.value=item.command;cmd.focus();}
+      historyDialog.close();
+    }),btn("删除",async()=>{
+      const s=selectedHistory;if(!s)return;
+      try{
+        if(s.saved)await api("/api/history/remove",{data:{name:s.saved,index}});
+        else s.ephemeralHistory.splice(index,1);
+        await loadHistory(s);
+      }catch(e){note(e.message,true);}
+    }));
+    list.append(row);
+  });
+  if(!list.childElementCount)list.append(node("p",filter?"没有匹配命令。":"还没有历史。勾选「记入历史」后从命令栏发送即可。","muted initial"));
+}
+async function loadHistory(s){
+  const result=s.saved?await api("/api/history",{data:{name:s.saved}}):s.ephemeralHistory;
+  if(s!==selectedHistory)return;
+  historyRows=result;showHistoryRows();
+}
+$("#history-open").onclick=()=>{
+  if(!active||active.kind)return;
+  selectedHistory=active;historyRows=[];$("#history-filter").value="";historyDialog.showModal();
+  loadHistory(active).catch(e=>note(e.message,true));
+};
+$("#history-close").onclick=()=>historyDialog.close();
+$("#history-filter").oninput=showHistoryRows;
+$("#history-clear").onclick=async()=>{
+  const s=selectedHistory;if(!s||!confirm("清空该连接的历史命令？"))return;
+  try{if(s.saved)await api("/api/history/clear",{data:{name:s.saved}});else s.ephemeralHistory.length=0;await loadHistory(s);}catch(e){note(e.message,true);}
+};
+
+$("#quit").onclick=async()=>{
+  if(tabs.length&&!confirm("退出 LiteSSH 并断开全部连接？"))return;
+  try{closing=true;await api("/api/quit",{data:{}});document.body.replaceChildren(node("p","LiteSSH 已退出，可以关闭窗口。","initial"));window.close();}
+  catch(e){closing=false;note(e.message,true);}
+};
+window.addEventListener("pagehide",()=>{
+  if(closing)return;
+  for(const s of tabs)if(s.id)fetch("/api/session/"+s.id+"/close",{method:"POST",headers:{"X-Lite-Token":token,"Content-Type":"application/json"},body:"{}",keepalive:true}).catch(()=>{});
+});
+setInterval(()=>{if(!closing)api("/api/live").catch(e=>note(e.message,true));},14000);
+reloadProfiles().catch(e=>note(e.message,true));

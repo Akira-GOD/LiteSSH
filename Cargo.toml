@@ -1,0 +1,30 @@
+[package]
+name = "litessh"
+version = "2.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "A small profile manager for OpenSSH"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+
+[dependencies]
+portable-pty = "0.9"
+tiny_http = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.2"
+zeroize = "1"
+
+[[bin]]
+name = "litessh"
+path = "src/main.rs"
+
+[[bin]]
+name = "litessh-desktop"
+path = "src/desktop.rs"

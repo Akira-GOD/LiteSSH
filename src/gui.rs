@@ -1,0 +1,1148 @@
+use super::*;
+#[path = "gui_tools.rs"]
+mod support;
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{BufReader, BufWriter, Read},
+    process::{Child as Process, ChildStdin, ChildStdout, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use support::*;
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+const MAX_FILE: usize = 32 * 1024 * 1024;
+const MAX_TERMINAL: usize = 1024 * 1024;
+const MAX_SESSIONS: usize = 16;
+
+struct Output {
+    data: VecDeque<u8>,
+    end: u64,
+    closed: bool,
+}
+struct Session {
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    input: Mutex<Box<dyn Write + Send>>,
+    child: Mutex<Box<dyn Child + Send + Sync>>,
+    out: Arc<Mutex<Output>>,
+    saved: Option<String>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Ok(child) = self.child.get_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+struct App {
+    token: String,
+    host: String,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    secrets: Mutex<HashMap<String, Ask>>,
+    records: Mutex<Records>,
+    stop: AtomicBool,
+    alive: Mutex<Instant>,
+}
+struct Http {
+    status: u16,
+    mime: &'static str,
+    bytes: Vec<u8>,
+    extra: Vec<(&'static str, String)>,
+}
+impl Http {
+    fn bytes(mime: &'static str, bytes: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            mime,
+            bytes,
+            extra: Vec::new(),
+        }
+    }
+    fn json(value: Value) -> Self {
+        Self::bytes(
+            "application/json; charset=utf-8",
+            value.to_string().into_bytes(),
+        )
+    }
+    fn error(status: u16, message: impl std::fmt::Display) -> Self {
+        Self {
+            status,
+            ..Self::json(json!({"error":message.to_string()}))
+        }
+    }
+    fn send(self, req: Request) {
+        let mut res = Response::from_data(self.bytes).with_status_code(StatusCode(self.status));
+        for (k, v) in [
+            ("Content-Type",self.mime),("Cache-Control","no-store"),
+            ("X-Content-Type-Options","nosniff"),("Referrer-Policy","no-referrer"),
+            ("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+        ] { res.add_header(Header::from_bytes(k,v).unwrap()); }
+        for (k, v) in self.extra {
+            res.add_header(Header::from_bytes(k, v).unwrap());
+        }
+        let _ = req.respond(res);
+    }
+}
+fn random_id() -> Res<String> {
+    let mut b = [0u8; 24];
+    getrandom::getrandom(&mut b).map_err(|e| err(e.to_string()))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+fn dims(rows: u16, cols: u16) -> PtySize {
+    PtySize {
+        rows: rows.clamp(5, 150),
+        cols: cols.clamp(10, 400),
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn new_session(
+    p: &Profile,
+    size: PtySize,
+    forward: Option<(String, String)>,
+    saved: Option<String>,
+    ask: Option<&AskVars>,
+    verify_only: bool,
+) -> Res<Arc<Session>> {
+    let b = Backend::find()?;
+    let mut cmd = CommandBuilder::new(b.0.join(Backend::name("ssh")));
+    let mut args = managed_opts(p, "ssh")?;
+    if let Some(ask) = ask {
+        let exe = env::current_exe()?;
+        cmd.env("SSH_ASKPASS", exe);
+        cmd.env("SSH_ASKPASS_REQUIRE", "force");
+        cmd.env("DISPLAY", "litessh");
+        cmd.env("LITESSH_ASKPASS_ID", &ask.token);
+        cmd.env("LITESSH_ASKPASS_HOST", &ask.host);
+        cmd.env(
+            "LITESSH_ASKPASS_PROMPT_VALUE",
+            format!("{}@{}'s password:", p.user, p.host),
+        );
+        let strict = [
+            "StrictHostKeyChecking=yes".to_owned(),
+            "BatchMode=no".into(),
+            "PasswordAuthentication=yes".into(),
+            "PreferredAuthentications=password".into(),
+            "KbdInteractiveAuthentication=no".into(),
+            "NumberOfPasswordPrompts=1".into(),
+            "PubkeyAuthentication=no".into(),
+            "ProxyJump=none".into(),
+            "ProxyCommand=none".into(),
+            "CanonicalizeHostname=no".into(),
+            format!("HostName={}", p.host),
+            "ConnectTimeout=12".into(),
+            "ForwardAgent=no".into(),
+        ];
+        args.splice(0..0, strict.into_iter().flat_map(|v| ["-o".to_owned(), v]));
+    } else {
+        cmd.env("SSH_ASKPASS_REQUIRE", "never");
+        cmd.env_remove("LITESSH_ASKPASS_ID");
+        cmd.env_remove("LITESSH_ASKPASS_HOST");
+        cmd.env_remove("LITESSH_ASKPASS_PROMPT_VALUE");
+    }
+    if verify_only {
+        let strict = [
+            "StrictHostKeyChecking=ask".to_owned(),
+            "BatchMode=no".into(),
+            "PreferredAuthentications=none".into(),
+            "NumberOfPasswordPrompts=0".into(),
+            "PubkeyAuthentication=no".into(),
+            "ProxyJump=none".into(),
+            "ProxyCommand=none".into(),
+            "CanonicalizeHostname=no".into(),
+            format!("HostName={}", p.host),
+            "ConnectTimeout=12".into(),
+        ];
+        args.splice(0..0, strict.into_iter().flat_map(|v| ["-o".to_owned(), v]));
+    }
+    if let Some((kind, spec)) = forward {
+        let (flag, spec) = tunnel(&[kind, spec])?;
+        args.extend([
+            "-N".into(),
+            "-T".into(),
+            "-o".into(),
+            "ExitOnForwardFailure=yes".into(),
+            flag,
+            spec,
+        ]);
+    } else {
+        args.push("-tt".into());
+    }
+    args.extend(["--".into(), p.host.clone()]);
+    cmd.args(args);
+    cmd.env("TERM", "xterm-256color");
+    pty_command(cmd, size, saved)
+}
+
+fn pty_command(cmd: CommandBuilder, size: PtySize, saved: Option<String>) -> Res<Arc<Session>> {
+    let pair = native_pty_system().openpty(size)?;
+    let child = pair.slave.spawn_command(cmd)?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader()?;
+    let input = pair.master.take_writer()?;
+    let out = Arc::new(Mutex::new(Output {
+        data: VecDeque::new(),
+        end: 0,
+        closed: false,
+    }));
+    let o = out.clone();
+    thread::spawn(move || {
+        let mut tmp = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut tmp) {
+            if n == 0 {
+                break;
+            }
+            let mut x = o.lock().unwrap();
+            x.data.extend(&tmp[..n]);
+            x.end += n as u64;
+            if x.data.len() > MAX_TERMINAL {
+                let excess = x.data.len() - MAX_TERMINAL;
+                x.data.drain(..excess);
+            }
+        }
+        o.lock().unwrap().closed = true;
+    });
+    Ok(Arc::new(Session {
+        master: Mutex::new(pair.master),
+        input: Mutex::new(input),
+        child: Mutex::new(child),
+        out,
+        saved,
+    }))
+}
+fn term_output(s: &Session, cursor: u64) -> Http {
+    let x = s.out.lock().unwrap();
+    let start = x.end - x.data.len() as u64;
+    let off = (cursor.clamp(start, x.end) - start) as usize;
+    let bytes: Vec<_> = x.data.iter().skip(off).take(65536).copied().collect();
+    let next = start + off as u64 + bytes.len() as u64;
+    let mut r = Http::bytes("application/octet-stream", bytes);
+    r.extra.push(("X-Lite-Next", next.to_string()));
+    r.extra
+        .push(("X-Lite-Closed", (x.closed && next == x.end).to_string()));
+    r
+}
+
+fn info(name: &str, p: &Profile) -> Value {
+    json!({"name":name,"user":p.user,"host":p.host,"port":p.port,"key":p.key,"jump":p.jump,"keep":p.keep})
+}
+fn all_profiles() -> Res<Vec<Value>> {
+    let mut v = Vec::new();
+    let entries = match fs::read_dir(profiles()?) {
+        Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(v),
+        Err(e) => return Err(e.into()),
+    };
+    let mut names = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|s| s.strip_suffix(".profile"))
+                .map(str::to_owned)
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    for n in names {
+        if let Ok(p) = load(&n) {
+            v.push(info(&n, &p));
+        }
+    }
+    Ok(v)
+}
+#[derive(Deserialize)]
+struct Save {
+    name: String,
+    user: String,
+    host: String,
+    port: u16,
+    key: String,
+    jump: String,
+    keep: u16,
+    replace: bool,
+}
+#[derive(Deserialize)]
+struct Open {
+    name: String,
+    rows: u16,
+    cols: u16,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    spec: String,
+}
+#[derive(Deserialize)]
+struct PasswordOpen {
+    user: String,
+    host: String,
+    port: u16,
+    password: String,
+    rows: u16,
+    cols: u16,
+    #[serde(default)]
+    name: String,
+}
+#[derive(Deserialize)]
+struct KeyStart {
+    name: String,
+    rows: u16,
+    cols: u16,
+}
+#[derive(Deserialize)]
+struct Enter {
+    command: String,
+    save: bool,
+}
+#[derive(Deserialize)]
+struct Size {
+    rows: u16,
+    cols: u16,
+}
+#[derive(Deserialize)]
+struct Remote {
+    name: String,
+    path: String,
+    #[serde(default)]
+    dest: String,
+    #[serde(default)]
+    dir: bool,
+}
+
+fn body(req: &mut Request, limit: usize) -> Res<Vec<u8>> {
+    if req.body_length().is_some_and(|n| n > limit) {
+        return Err(err("请求内容超过大小限制"));
+    }
+    let mut buf = Vec::new();
+    req.as_reader()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        return Err(err("请求内容超过大小限制"));
+    }
+    Ok(buf)
+}
+fn data<T: serde::de::DeserializeOwned>(req: &mut Request) -> Res<T> {
+    Ok(serde_json::from_slice(&body(req, 32768)?)?)
+}
+fn header(req: &Request, name: &str) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str().to_owned())
+}
+fn unhex(s: &str) -> Res<String> {
+    if s.len() > 16384 || s.len() % 2 != 0 || !s.is_ascii() {
+        return Err(err("路径编码错误"));
+    }
+    let mut out = Vec::new();
+    for i in (0..s.len()).step_by(2) {
+        out.push(u8::from_str_radix(&s[i..i + 2], 16)?);
+    }
+    Ok(String::from_utf8(out)?)
+}
+fn session(app: &App, id: &str) -> Res<Arc<Session>> {
+    app.sessions
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .ok_or_else(|| err("终端会话未找到"))
+}
+fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
+    let is_post = *req.method() == Method::Post;
+    let ok = || Http::json(json!({"ok":true}));
+    match (is_post, path) {
+        (false, "/api/profiles") => return Ok(Http::json(json!(all_profiles()?))),
+        (false, "/api/live") => return Ok(ok()),
+        (true, "/api/quit") => {
+            app.stop.store(true, Ordering::Relaxed);
+            return Ok(ok());
+        }
+        (true, "/api/profile") => {
+            let a: Save = data(req)?;
+            let mut v = vec![
+                a.name,
+                format!("{}@{}", a.user, a.host),
+                "-p".into(),
+                a.port.to_string(),
+                "--keepalive".into(),
+                a.keep.to_string(),
+            ];
+            if !a.key.is_empty() {
+                v.extend(["-i".into(), a.key]);
+            }
+            if !a.jump.is_empty() {
+                v.extend(["-J".into(), a.jump]);
+            }
+            if a.replace {
+                v.push("--replace".into());
+            }
+            add(&v)?;
+            return Ok(ok());
+        }
+        (true, "/api/profile/remove") => {
+            let a: Value = data(req)?;
+            let n = a["name"].as_str().ok_or_else(|| err("缺少别名"))?;
+            fs::remove_file(profile_path(n)?)?;
+            return Ok(ok());
+        }
+        (false, "/api/keys") => return Ok(Http::json(keys(app))),
+        (true, "/api/keys/add") => {
+            let k: Key = data(req)?;
+            register(app, k, true)?;
+            return Ok(ok());
+        }
+        (true, "/api/keys/remove" | "/api/keys/public") => {
+            let a: Value = data(req)?;
+            let n = a["name"].as_str().ok_or_else(|| err("缺少密钥名称"))?;
+            if path.ends_with("/public") {
+                return Ok(Http::json(public_key(app, n)?));
+            }
+            forget_key(app, n)?;
+            return Ok(ok());
+        }
+        (true, "/api/keys/generate") => {
+            let a: KeyStart = data(req)?;
+            return Ok(Http::json(keygen(app, a.name, a.rows, a.cols)?));
+        }
+        (true, "/api/history" | "/api/history/clear" | "/api/history/remove") => {
+            let a: Value = data(req)?;
+            let n = alias(a["name"].as_str().ok_or_else(|| err("缺少连接名称"))?)?;
+            load(&n)?;
+            if path.ends_with("/clear") {
+                clear_history(app, &n)?;
+                return Ok(ok());
+            }
+            if path.ends_with("/remove") {
+                let ix = a["index"]
+                    .as_u64()
+                    .filter(|n| *n < 100)
+                    .ok_or_else(|| err("历史序号无效"))?;
+                remove_history_row(app, &n, ix as usize)?;
+                return Ok(ok());
+            }
+            return Ok(Http::json(history(app, &n)));
+        }
+        (true, "/api/verify-host") => {
+            let a: PasswordOpen = data(req)?;
+            let secret = Secret(a.password);
+            if !secret.0.is_empty() {
+                return Err(err("核对主机指纹时请不要发送密码"));
+            }
+            let (user, host) = destination(&format!("{}@{}", a.user, a.host))?;
+            if a.port == 0 {
+                return Err(err("端口必须为 1–65535"));
+            }
+            let p = Profile {
+                user,
+                host,
+                port: a.port,
+                ..Profile::default()
+            };
+            let mut sessions = app.sessions.lock().unwrap();
+            if sessions.len() >= MAX_SESSIONS {
+                return Err(err("最多同时打开 16 个会话"));
+            }
+            let id = random_id()?;
+            let s = new_session(&p, dims(a.rows, a.cols), None, None, None, true)?;
+            sessions.insert(id.clone(), s);
+            return Ok(Http::json(json!({"id":id,"label":p.host})));
+        }
+        (true, "/api/password") => {
+            use zeroize::Zeroize;
+            let mut bytes = body(req, 8192)?;
+            let a = serde_json::from_slice::<PasswordOpen>(&bytes);
+            bytes.zeroize();
+            let a = a?;
+            let secret = Secret(a.password);
+            let (user, host) = destination(&format!("{}@{}", a.user, a.host))?;
+            if a.port == 0 {
+                return Err(err("端口必须为 1–65535"));
+            }
+            let saved = if a.name.is_empty() {
+                None
+            } else {
+                let n = alias(&a.name)?;
+                let p = load(&n)?;
+                if user == p.user && host == p.host && a.port == p.port && p.jump.is_empty() {
+                    Some(n)
+                } else {
+                    None
+                }
+            };
+            let p = Profile {
+                user,
+                host,
+                port: a.port,
+                ..Profile::default()
+            };
+            let mut sessions = app.sessions.lock().unwrap();
+            if sessions.len() >= MAX_SESSIONS {
+                return Err(err("最多同时打开 16 个会话"));
+            }
+            let id = random_id()?;
+            let ask = create_ask(app, secret)?;
+            let launch = new_session(
+                &p,
+                dims(a.rows, a.cols),
+                None,
+                saved.clone(),
+                Some(&ask),
+                false,
+            );
+            let s = match launch {
+                Ok(s) => s,
+                Err(e) => {
+                    app.secrets.lock().unwrap().remove(&ask.token);
+                    return Err(e);
+                }
+            };
+            sessions.insert(id.clone(), s);
+            return Ok(Http::json(
+                json!({"id":id,"saved":saved,"label":format!("{}@{}",p.user,p.host)}),
+            ));
+        }
+        (true, "/api/open") => {
+            let a: Open = data(req)?;
+            let mut sessions = app.sessions.lock().unwrap();
+            if sessions.len() >= MAX_SESSIONS {
+                return Err(err("最多同时打开 16 个会话"));
+            }
+            let id = random_id()?;
+            let forward = if a.kind.is_empty() {
+                None
+            } else {
+                Some((a.kind, a.spec))
+            };
+            let n = alias(&a.name)?;
+            let history_name = if forward.is_none() {
+                Some(n.clone())
+            } else {
+                None
+            };
+            let s = new_session(
+                &load(&n)?,
+                dims(a.rows, a.cols),
+                forward,
+                history_name,
+                None,
+                false,
+            )?;
+            sessions.insert(id.clone(), s);
+            return Ok(Http::json(json!({"id":id})));
+        }
+        (true, "/api/files/upload") => {
+            let name = header(req, "X-Lite-Profile").ok_or_else(|| err("缺少会话"))?;
+            let path = unhex(&header(req, "X-Lite-Path").ok_or_else(|| err("缺少路径"))?)?;
+            let bytes = body(req, MAX_FILE)?;
+            let mut f = Sftp::open(&load(&name)?)?;
+            f.upload(&path, &bytes)?;
+            return Ok(ok());
+        }
+        (
+            true,
+            "/api/files/list"
+            | "/api/files/download"
+            | "/api/files/mkdir"
+            | "/api/files/rename"
+            | "/api/files/remove",
+        ) => {
+            let a: Remote = data(req)?;
+            let mut s = Sftp::open(&load(&a.name)?)?;
+            return Ok(match path {
+                "/api/files/list" => Http::json(s.list(&a.path)?),
+                "/api/files/download" => {
+                    Http::bytes("application/octet-stream", s.download(&a.path)?)
+                }
+                "/api/files/mkdir" => {
+                    s.mkdir(&a.path)?;
+                    ok()
+                }
+                "/api/files/rename" => {
+                    s.rename(&a.path, &a.dest)?;
+                    ok()
+                }
+                _ => {
+                    s.remove(&a.path, a.dir)?;
+                    ok()
+                }
+            });
+        }
+        (true, "/api/status") => {
+            let a: Value = data(req)?;
+            let n = a["name"].as_str().ok_or_else(|| err("缺少别名"))?;
+            return Ok(Http::json(stats(&load(n)?)?));
+        }
+        _ => {}
+    }
+    if let Some(rest) = path.strip_prefix("/api/session/") {
+        let (id, op) = rest.split_once('/').ok_or_else(|| err("会话路径错误"))?;
+        let (action, query) = op.split_once('?').unwrap_or((op, ""));
+        let sess = session(app, id)?;
+        match (is_post, action) {
+            (false, "out") => {
+                return Ok(term_output(
+                    &sess,
+                    query
+                        .strip_prefix("from=")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                ))
+            }
+            (true, "in") => {
+                let b = body(req, 65536)?;
+                let mut w = sess.input.lock().unwrap();
+                w.write_all(&b)?;
+                w.flush()?;
+                return Ok(ok());
+            }
+            (true, "command") => {
+                let a: Enter = data(req)?;
+                let line = a.command.trim_end();
+                plain(line)?;
+                if line.trim().is_empty() || line.len() > 2048 {
+                    return Err(err("只接受 1–2048 字节的单行命令"));
+                }
+                if sess.out.lock().unwrap().closed {
+                    return Err(err("终端已断开"));
+                }
+                {
+                    let mut w = sess.input.lock().unwrap();
+                    w.write_all(line.as_bytes())?;
+                    w.write_all(b"\r")?;
+                    w.flush()?;
+                }
+                let mut warning = None;
+                if a.save {
+                    if let Some(n) = sess.saved.as_deref() {
+                        if let Err(e) = log_command(app, n, line) {
+                            warning = Some(e.to_string());
+                        }
+                    }
+                }
+                return Ok(Http::json(json!({"ok":true,"warning":warning})));
+            }
+            (true, "size") => {
+                let z: Size = data(req)?;
+                sess.master.lock().unwrap().resize(dims(z.rows, z.cols))?;
+                return Ok(ok());
+            }
+            (true, "close") => {
+                app.sessions.lock().unwrap().remove(id);
+                return Ok(ok());
+            }
+            _ => {}
+        }
+    }
+    Ok(Http::error(404, "这个操作不存在"))
+}
+fn handle(app: &App, mut req: Request) {
+    let url = req.url().to_owned();
+    let host = header(&req, "Host").unwrap_or_default();
+    let origin = header(&req, "Origin");
+    if host != app.host
+        || origin
+            .as_deref()
+            .is_some_and(|v| v != format!("http://{}", app.host))
+    {
+        Http::error(403, "仅供本机应用窗口访问").send(req);
+        return;
+    }
+    if url == "/_ask" {
+        ask_reply(app, req);
+        return;
+    }
+    if url.starts_with("/api/") {
+        if header(&req, "X-Lite-Token").as_deref() != Some(&app.token) {
+            Http::error(403, "应用授权已失效，请重新打开 LiteSSH").send(req);
+            return;
+        }
+        if !matches!(req.method(), Method::Get | Method::Post) {
+            Http::error(405, "不支持此方法").send(req);
+            return;
+        }
+        *app.alive.lock().unwrap() = Instant::now();
+        work(app, &mut req, &url)
+            .unwrap_or_else(|e| Http::error(400, e))
+            .send(req);
+        return;
+    }
+    if *req.method() != Method::Get {
+        Http::error(405, "不支持此方法").send(req);
+        return;
+    }
+    let asset: Option<(&str, &[u8])> = match url.as_str() {
+        "/" => Some(("text/html; charset=utf-8", include_bytes!("ui/index.html"))),
+        "/app.css" => Some(("text/css; charset=utf-8", include_bytes!("ui/app.css"))),
+        "/app.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("ui/app.js"),
+        )),
+        "/xterm.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("ui/xterm.js"),
+        )),
+        "/xterm.css" => Some(("text/css; charset=utf-8", include_bytes!("ui/xterm.css"))),
+        "/fit.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("ui/fit.js"),
+        )),
+        _ => None,
+    };
+    if let Some((m, b)) = asset {
+        Http::bytes(m, b.to_vec()).send(req);
+    } else {
+        Http::error(404, "文件不存在").send(req);
+    }
+}
+fn browser(url: &str) -> Res<()> {
+    if cfg!(windows) {
+        let isolated = profiles()?.parent().unwrap().join("desktop-browser");
+        fs::create_dir_all(&isolated)?;
+        for dir in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+            if let Some(root) = env::var_os(dir) {
+                for rel in [
+                    "Microsoft/Edge/Application/msedge.exe",
+                    "Google/Chrome/Application/chrome.exe",
+                ] {
+                    let exe = PathBuf::from(&root).join(rel);
+                    if exe.is_file() {
+                        Command::new(exe)
+                            .arg(format!("--user-data-dir={}", isolated.display()))
+                            .args([
+                                "--no-first-run",
+                                "--no-default-browser-check",
+                                "--disable-extensions",
+                            ])
+                            .arg(format!("--app={url}"))
+                            .spawn()?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        return Err(err(
+            "未找到 Microsoft Edge 或 Chrome，请安装其中一个后重试。",
+        ));
+    }
+    if cfg!(target_os = "macos") {
+        Command::new("open").arg(url).spawn()?;
+    } else {
+        Command::new("xdg-open").arg(url).spawn()?;
+    }
+    Ok(())
+}
+pub use support::askpass_mode;
+pub fn start() -> Res<()> {
+    let server = Arc::new(Server::http("127.0.0.1:0").map_err(|e| err(e.to_string()))?);
+    let host = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| err("本机地址不可用"))?
+        .to_string();
+    let token = random_id()?;
+    let app = Arc::new(App {
+        token,
+        host,
+        sessions: Mutex::new(HashMap::new()),
+        secrets: Mutex::new(HashMap::new()),
+        records: Mutex::new(load_records()?),
+
+        stop: AtomicBool::new(false),
+        alive: Mutex::new(Instant::now()),
+    });
+    let url = format!("http://{}/#{}", app.host, app.token);
+    for _ in 0..8 {
+        let (a, s) = (app.clone(), server.clone());
+        thread::spawn(move || {
+            while !a.stop.load(Ordering::Relaxed) {
+                match s.recv_timeout(Duration::from_millis(250)) {
+                    Ok(Some(q)) => handle(&a, q),
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    if env::args().any(|a| a == "--no-browser") {
+        println!("{url}");
+    } else {
+        browser(&url)?;
+    }
+    while !app.stop.load(Ordering::Relaxed)
+        && app.alive.lock().unwrap().elapsed() < Duration::from_secs(180)
+    {
+        app.secrets
+            .lock()
+            .unwrap()
+            .retain(|_, a| a.created.elapsed() < Duration::from_secs(35));
+        thread::sleep(Duration::from_millis(200));
+    }
+    app.stop.store(true, Ordering::Relaxed);
+    app.sessions.lock().unwrap().clear();
+    Ok(())
+}
+
+fn background(p: &Profile) -> Res<(Command, Vec<String>)> {
+    let b = Backend::find()?;
+    let mut cmd = b.cmd("ssh")?;
+    let mut args = managed_opts(p, "ssh")?;
+    args.splice(
+        0..0,
+        [
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "-o".into(),
+            "ConnectTimeout=8".into(),
+            "-o".into(),
+            "ServerAliveInterval=10".into(),
+            "-o".into(),
+            "ServerAliveCountMax=2".into(),
+        ],
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW for noninteractive queries
+    }
+    cmd.env("SSH_ASKPASS_REQUIRE", "never");
+    Ok((cmd, args))
+}
+fn stats(p: &Profile) -> Res<Value> {
+    let (mut cmd, args) = background(p)?;
+    let query = r#"printf 'HOST '; hostname; printf 'UP '; cat /proc/uptime; printf 'LOAD '; cat /proc/loadavg
+awk '/^MemTotal:|^MemAvailable:|^MemFree:/ {print $1, $2}' /proc/meminfo
+df -Pk / | tail -n 1
+sample() {
+  awk '/^cpu / {print "CPU", $2+$3+$4+$5+$6+$7+$8+$9, $5+$6; exit}' /proc/stat
+  awk -F: 'NR>2 {name=$1; gsub(/^[[:space:]]+/, "", name); if(name=="lo") next; sub(/^[[:space:]]+/, "", $2); split($2, f, /[[:space:]]+/); rx+=f[1]; tx+=f[9]} END {printf "NET %.0f %.0f\n", rx, tx}' /proc/net/dev
+}
+sample; sleep 1; sample"#;
+    let out = cmd
+        .args(args)
+        .args(["-T", "--", &p.host, query])
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(err(format!(
+            "状态读取失败：{}（先在终端确认指纹；后台需要密钥或 ssh-agent）",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let output = String::from_utf8_lossy(&out.stdout);
+    let mut host = "";
+    let mut up = 0.0;
+    let mut load = "-";
+    let mut total = 0_u64;
+    let mut avail = 0_u64;
+    let mut free = 0_u64;
+    let mut disk = "-";
+    let mut cpu = Vec::new();
+    let mut net = Vec::new();
+    for l in output.lines() {
+        if let Some(x) = l.strip_prefix("HOST ") {
+            host = x;
+        } else if let Some(x) = l.strip_prefix("UP ") {
+            up = x
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0);
+        } else if let Some(x) = l.strip_prefix("LOAD ") {
+            load = x.split_whitespace().next().unwrap_or("-");
+        } else if let Some(x) = l.strip_prefix("MemTotal: ") {
+            total = x.parse().unwrap_or(0);
+        } else if let Some(x) = l.strip_prefix("MemAvailable: ") {
+            avail = x.parse().unwrap_or(0);
+        } else if let Some(x) = l.strip_prefix("MemFree: ") {
+            free = x.parse().unwrap_or(0);
+        } else if let Some(x) = l.strip_prefix("CPU ") {
+            if let Some((a, b)) = pair_numbers(x) {
+                cpu.push((a, b));
+            }
+        } else if let Some(x) = l.strip_prefix("NET ") {
+            if let Some((a, b)) = pair_numbers(x) {
+                net.push((a, b));
+            }
+        } else if let Some(x) = l
+            .split_whitespace()
+            .rev()
+            .nth(1)
+            .filter(|s| s.ends_with('%'))
+        {
+            disk = x;
+        }
+    }
+    let cpu = match cpu.as_slice() {
+        [(t1, i1), (t2, i2), ..] if t2 > t1 => {
+            Some((1.0 - ((i2 - i1) / (t2 - t1))).clamp(0.0, 1.0) * 100.0)
+        }
+        _ => None,
+    };
+    let (rx, tx) = match net.as_slice() {
+        [(r1, t1), (r2, t2), ..] => (Some((r2 - r1).max(0.0)), Some((t2 - t1).max(0.0))),
+        _ => (None, None),
+    };
+    Ok(
+        json!({"host":host,"cpu":cpu,"rx":rx,"tx":tx,"uptime":up,"load":load,"memory_total":total,"memory_available":if avail>0{avail}else{free},"disk":disk}),
+    )
+}
+
+fn pair_numbers(s: &str) -> Option<(f64, f64)> {
+    let mut x = s.split_whitespace();
+    Some((x.next()?.parse().ok()?, x.next()?.parse().ok()?))
+}
+
+// SFTP v3 over an OpenSSH-authenticated subsystem. All paths are protocol strings, not shell text.
+struct Sftp {
+    child: Process,
+    stdin: BufWriter<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    id: u32,
+}
+impl Drop for Sftp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+fn u32v(v: &mut Vec<u8>, x: u32) {
+    v.extend(x.to_be_bytes());
+}
+fn u64v(v: &mut Vec<u8>, x: u64) {
+    v.extend(x.to_be_bytes());
+}
+fn strv(v: &mut Vec<u8>, s: &[u8]) {
+    u32v(v, s.len() as u32);
+    v.extend(s);
+}
+fn take<'a>(v: &mut &'a [u8], n: usize) -> Res<&'a [u8]> {
+    if v.len() < n {
+        return Err(err("SFTP 返回的包不完整"));
+    }
+    let (front, tail) = v.split_at(n);
+    *v = tail;
+    Ok(front)
+}
+fn read32(v: &mut &[u8]) -> Res<u32> {
+    Ok(u32::from_be_bytes(take(v, 4)?.try_into()?))
+}
+fn read64(v: &mut &[u8]) -> Res<u64> {
+    Ok(u64::from_be_bytes(take(v, 8)?.try_into()?))
+}
+fn reads<'a>(v: &mut &'a [u8]) -> Res<&'a [u8]> {
+    let n = read32(v)?;
+    take(v, n as usize)
+}
+fn textpath(p: &str) -> Res<Vec<u8>> {
+    plain(p)?;
+    if p.is_empty() {
+        return Err(err("远端路径不能为空"));
+    }
+    let mut v = Vec::new();
+    strv(&mut v, p.as_bytes());
+    Ok(v)
+}
+fn status(v: &[u8]) -> Res<u32> {
+    let mut v = v;
+    let n = read32(&mut v)?;
+    if n <= 1 {
+        return Ok(n);
+    }
+    let why = String::from_utf8_lossy(reads(&mut v).unwrap_or_default());
+    Err(err(format!("SFTP 错误 {n}：{why}")))
+}
+fn attrs(v: &mut &[u8]) -> Res<(u64, u32, u32)> {
+    let flags = read32(v)?;
+    let size = if flags & 1 != 0 { read64(v)? } else { 0 };
+    if flags & 2 != 0 {
+        take(v, 8)?;
+    }
+    let mode = if flags & 4 != 0 { read32(v)? } else { 0 };
+    let mtime = if flags & 8 != 0 {
+        read32(v)?;
+        read32(v)?
+    } else {
+        0
+    };
+    if flags & 0x80000000 != 0 {
+        let n = read32(v)?;
+        for _ in 0..n {
+            reads(v)?;
+            reads(v)?;
+        }
+    }
+    Ok((size, mode, mtime))
+}
+impl Sftp {
+    fn open(p: &Profile) -> Res<Self> {
+        let (mut cmd, args) = background(p)?;
+        let mut child = cmd
+            .args(args)
+            .args(["-T", "-s", "--", &p.host, "sftp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = BufWriter::new(child.stdin.take().unwrap());
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut s = Self {
+            child,
+            stdin,
+            stdout,
+            id: 0,
+        };
+        s.send(&[1, 0, 0, 0, 3])?;
+        let r=s.recv().map_err(|_|err("SFTP 未连接：先在终端接受已核对的主机指纹，再使用密钥或 ssh-agent；服务器须支持 SFTP。"))?;
+        if r.first() != Some(&2) || read32(&mut &r[1..])? != 3 {
+            return Err(err("服务器未提供 SFTP v3"));
+        }
+        Ok(s)
+    }
+    fn recv(&mut self) -> Res<Vec<u8>> {
+        let mut n = [0u8; 4];
+        self.stdout.read_exact(&mut n)?;
+        let count = u32::from_be_bytes(n) as usize;
+        if count == 0 || count > 2 * 1024 * 1024 {
+            return Err(err("SFTP 数据包长度超出限制"));
+        }
+        let mut b = vec![0; count];
+        self.stdout.read_exact(&mut b)?;
+        Ok(b)
+    }
+    fn send(&mut self, data: &[u8]) -> Res<()> {
+        self.stdin.write_all(&(data.len() as u32).to_be_bytes())?;
+        self.stdin.write_all(data)?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+    fn ask(&mut self, code: u8, v: Vec<u8>) -> Res<(u8, Vec<u8>)> {
+        self.id += 1;
+        let mut q = vec![code];
+        u32v(&mut q, self.id);
+        q.extend(v);
+        self.send(&q)?;
+        let packet = self.recv()?;
+        let mut x = packet.as_slice();
+        let msg = take(&mut x, 1)?[0];
+        if read32(&mut x)? != self.id {
+            return Err(err("SFTP 请求号不匹配"));
+        }
+        Ok((msg, x.to_vec()))
+    }
+    fn expect(&mut self, code: u8, v: Vec<u8>, result: u8) -> Res<Vec<u8>> {
+        let (kind, v) = self.ask(code, v)?;
+        if kind == result {
+            return Ok(v);
+        }
+        if kind == 101 {
+            status(&v)?;
+        }
+        Err(err("服务器返回了意外的 SFTP 响应"))
+    }
+    fn yes(&mut self, code: u8, v: Vec<u8>) -> Res<()> {
+        let bytes = self.expect(code, v, 101)?;
+        if status(&bytes)? != 0 {
+            return Err(err("SFTP 操作未成功"));
+        }
+        Ok(())
+    }
+    fn list(&mut self, path: &str) -> Res<Value> {
+        let resolved = self.expect(16, textpath(path)?, 104)?;
+        let mut c = resolved.as_slice();
+        if read32(&mut c)? == 0 {
+            return Err(err("远端路径不存在"));
+        }
+        let path = String::from_utf8(reads(&mut c)?.to_vec())?;
+        let handle = self.expect(11, textpath(&path)?, 102)?;
+        let mut items = Vec::new();
+        while items.len() < 2000 {
+            let (kind, v) = self.ask(12, handle.clone())?;
+            if kind == 101 {
+                if status(&v)? == 1 {
+                    break;
+                }
+                return Err(err("SFTP 目录响应有误"));
+            }
+            if kind != 104 {
+                return Err(err("SFTP 目录响应有误"));
+            }
+            let mut x = v.as_slice();
+            let n = read32(&mut x)?;
+            for _ in 0..n {
+                let raw = reads(&mut x)?;
+                reads(&mut x)?;
+                let (size, mode, mtime) = attrs(&mut x)?;
+                if let Ok(name) = std::str::from_utf8(raw) {
+                    if name != "." && name != ".." && !name.contains('/') && plain(name).is_ok() {
+                        items.push(json!({"name":name,"size":size,"dir":mode&0o170000==0o040000,"link":mode&0o170000==0o120000,"mtime":mtime}));
+                    }
+                }
+            }
+        }
+        self.yes(4, handle)?;
+        Ok(json!({"path":path,"entries":items,"truncated":items.len()>=2000}))
+    }
+    fn download(&mut self, path: &str) -> Res<Vec<u8>> {
+        let mut q = textpath(path)?;
+        u32v(&mut q, 1);
+        u32v(&mut q, 0);
+        let handle = self.expect(3, q, 102)?;
+        let mut out = Vec::new();
+        loop {
+            let mut q = handle.clone();
+            u64v(&mut q, out.len() as u64);
+            u32v(&mut q, 32768);
+            let (kind, v) = self.ask(5, q)?;
+            if kind == 101 && status(&v)? == 1 {
+                break;
+            }
+            if kind != 103 {
+                return Err(err("SFTP 文件读取失败"));
+            }
+            let packet = reads(&mut &v[..])?;
+            if packet.is_empty() {
+                break;
+            }
+            if out.len() + packet.len() > MAX_FILE {
+                return Err(err("单个文件上限为 32 MiB，请用终端里的原生工具传大文件"));
+            }
+            out.extend(packet);
+        }
+        self.yes(4, handle)?;
+        Ok(out)
+    }
+    fn upload(&mut self, path: &str, bytes: &[u8]) -> Res<()> {
+        let mut q = textpath(path)?;
+        u32v(&mut q, 2 | 8 | 32);
+        u32v(&mut q, 0); // write, create, exclusive
+        let h = self.expect(3, q, 102)?;
+        for (i, chunk) in bytes.chunks(32768).enumerate() {
+            let mut q = h.clone();
+            u64v(&mut q, (i * 32768) as u64);
+            strv(&mut q, chunk);
+            self.yes(6, q)?;
+        }
+        self.yes(4, h)
+    }
+    fn mkdir(&mut self, path: &str) -> Res<()> {
+        let mut q = textpath(path)?;
+        u32v(&mut q, 0);
+        self.yes(14, q)
+    }
+    fn remove(&mut self, path: &str, dir: bool) -> Res<()> {
+        self.yes(if dir { 15 } else { 13 }, textpath(path)?)
+    }
+    fn rename(&mut self, src: &str, dst: &str) -> Res<()> {
+        let mut q = textpath(src)?;
+        q.extend(textpath(dst)?);
+        self.yes(18, q)
+    }
+}
