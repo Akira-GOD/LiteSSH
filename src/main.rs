@@ -1,4 +1,6 @@
 pub mod gui;
+mod proxy;
+pub use proxy::helper_mode as proxy_helper_mode;
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -12,7 +14,7 @@ use std::{
 const HELP: &str = "
 LiteSSH | 轻量 OpenSSH 命令行助手
 
-  litessh add <别名> <用户@主机> [-p 端口] [-i 私钥文件] [-J 跳板] [--keepalive 秒] [--replace]
+  litessh add <别名> <用户@主机> [-p 端口] [-i 私钥文件] [-J 跳板 | --proxy \"类型 主机 端口\"] [--keepalive 秒] [--replace]
   litessh list | show <别名> | remove <别名>
   litessh connect <别名> [-- SSH选项...]
   litessh run <别名> -- <远端命令>
@@ -44,6 +46,7 @@ struct Profile {
     key: String,
     jump: String,
     keep: u16,
+    proxy: Option<proxy::Proxy>,
 }
 
 fn plain(s: &str) -> Res<()> {
@@ -156,15 +159,20 @@ fn absolute(s: &str) -> Res<PathBuf> {
 
 impl Profile {
     fn encode(&self) -> String {
-        format!(
+        let mut data = format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n",
             self.user, self.host, self.port, self.key, self.jump, self.keep
-        )
+        );
+        if let Some(proxy) = &self.proxy {
+            data.push_str(&proxy.encode());
+            data.push('\n');
+        }
+        data
     }
 
     fn decode(s: &str) -> Res<Self> {
         let fields: Vec<_> = s.lines().collect();
-        if fields.len() != 6 || !id(fields[0]) {
+        if !matches!(fields.len(), 6 | 7) || !id(fields[0]) {
             return Err(err("会话文件格式错误"));
         }
         let key = fields[3];
@@ -175,6 +183,13 @@ impl Profile {
         if !fields[4].is_empty() {
             check_jump(fields[4])?;
         }
+        let proxy = fields
+            .get(6)
+            .map(|line| proxy::Proxy::parse(line))
+            .transpose()?;
+        if proxy.is_some() && !fields[4].is_empty() {
+            return Err(err("代理与 SSH 跳板不能同时设置"));
+        }
         Ok(Self {
             user: fields[0].into(),
             host: hostname(fields[1])?,
@@ -182,6 +197,7 @@ impl Profile {
             key: key.into(),
             jump: fields[4].into(),
             keep: fields[5].parse()?,
+            proxy,
         })
     }
 
@@ -298,6 +314,7 @@ fn add(a: &[String]) -> Res<()> {
                 check_jump(v)?;
                 p.jump = v.clone()
             }
+            "--proxy" => p.proxy = Some(proxy::Proxy::parse(v)?),
             "--keepalive" => {
                 p.keep = v
                     .parse::<u16>()
@@ -305,6 +322,16 @@ fn add(a: &[String]) -> Res<()> {
             }
             _ => return Err(err(format!("未知选项 {k}"))),
         }
+    }
+    if p.proxy.is_some() && !p.jump.is_empty() {
+        return Err(err("代理与 SSH 跳板不能同时设置"));
+    }
+    if p.proxy
+        .as_ref()
+        .is_some_and(|proxy| proxy.kind == "socks4a")
+        && p.host.contains(':')
+    {
+        return Err(err("IPv6 目标请使用 SOCKS5 或 HTTP CONNECT"));
     }
     let path = profile_path(&name)?;
     let dir = profiles()?;
@@ -528,6 +555,18 @@ fn managed_opts(p: &Profile, tool: &str) -> Res<Vec<String>> {
         }
     }
     let mut opts = p.opts(tool);
+    if let Some(proxy) = &p.proxy {
+        for value in [
+            proxy.ssh_option(&p.host, p.port)?,
+            "ProxyUseFdpass=no".into(),
+            "ControlMaster=no".into(),
+            "ControlPath=none".into(),
+            "CanonicalizeHostname=no".into(),
+            format!("HostName={}", p.host),
+        ] {
+            opts.extend(["-o".into(), value]);
+        }
+    }
     if let Some(path) = env::var_os("LITESSH_SSH_CONFIG") {
         let path = PathBuf::from(path);
         if !path.is_absolute() || !path.is_file() {
@@ -763,6 +802,9 @@ fn main_result() -> Res<ExitCode> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = proxy_helper_mode() {
+        return ExitCode::from(code);
+    }
     match main_result() {
         Ok(status) => status,
         Err(e) => {
@@ -821,6 +863,16 @@ mod tests {
         assert_eq!(p.opts("scp")[0], "-P");
         assert_eq!(p.remote("/tmp/a b").unwrap(), "[::1]:/tmp/a b");
         assert!(p.remote("a\nb").is_err());
+    }
+    #[test]
+    fn proxy_profiles_roundtrip_without_changing_legacy_format() {
+        let legacy = "dev\nlocalhost\n22\n\n\n30\n";
+        let mut p = Profile::decode(legacy).unwrap();
+        assert_eq!(p.encode(), legacy);
+        p.proxy = Some(proxy::Proxy::parse("socks5 ::1 1080").unwrap());
+        assert_eq!(Profile::decode(&p.encode()).unwrap(), p);
+        p.jump = "dev@jump".into();
+        assert!(Profile::decode(&p.encode()).is_err());
     }
     #[test]
     fn forwards() {

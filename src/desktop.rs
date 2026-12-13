@@ -4,6 +4,9 @@
 mod core_app;
 
 fn main() {
+    if let Some(code) = core_app::proxy_helper_mode() {
+        std::process::exit(i32::from(code));
+    }
     if let Some(code) = core_app::gui::askpass_mode() {
         std::process::exit(code);
     }

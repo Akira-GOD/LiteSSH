@@ -106,12 +106,32 @@ function showProfiles(){
 function selectProfile(n){selected.has(n)?selected.delete(n):selected.add(n);showProfiles();}
 async function reloadProfiles(){
   const [p,d]=await Promise.all([api("/api/profiles"),api("/api/prefs")]);
-  profiles=p;ui=d.ui;meta=d.sessions;applyUi();showProfiles();
+  profiles=p;ui=d.ui;meta=d.sessions;applyUi();refreshWorkspace();
 }
 function openConnection(p,forceTerminal=false){
-  if(!forceTerminal && prefs(p.name).auth==="password"){openPassword(p);return;}
+  if(!forceTerminal && !p.jump && prefs(p.name).auth==="password"){openPassword(p);return;}
   openTab(p);
 }
+function proxyFields(form) {
+  const enabled = !!form.elements.proxy_kind.value;
+  for (const key of ["proxy_host","proxy_port"]) {
+    const input = form.elements[key];
+    input.disabled = !enabled;
+    input.required = enabled;
+    input.closest("label").hidden = !enabled;
+  }
+  $("#proxy-help").hidden = !enabled;
+  $("#jump-field").hidden = enabled;
+  form.elements.jump.disabled = enabled;
+}
+$("#profile-form").elements.proxy_kind.onchange = e => {
+  const form=e.target.form;
+  if (!form.elements.proxy_port.value) {
+    const suggested={socks5:1080,socks4a:1080,http:8080}[e.target.value];
+    if(suggested) form.elements.proxy_port.placeholder=String(suggested);
+  }
+  proxyFields(form);
+};
 async function openProfile(p){
   if(p && tabs.some(s=>s.saved===p.name)){note("请先关闭此连接的所有标签，再修改或删除连接。",true);return;}
   editing=p?.name||null;
@@ -130,6 +150,10 @@ async function openProfile(p){
     },"delete-profile");
     form.querySelector(".dialog-end").prepend(del);
   }
+  form.elements.proxy_kind.value=p?.proxy?.kind||"";
+  form.elements.proxy_host.value=p?.proxy?.host||"";
+  form.elements.proxy_port.value=p?.proxy?.port||"";
+  proxyFields(form);
   const ref=form.elements.keyref;ref.replaceChildren(new Option("手动填写路径",""));
   try{for(const k of await api("/api/keys"))if(k.ready)ref.append(new Option(k.name,k.path));ref.value=[...ref.options].some(o=>o.value===form.elements.key.value)?form.elements.key.value:"";}catch{}
   $("#profile-dialog").showModal();
@@ -141,6 +165,9 @@ $("#profile-form").addEventListener("submit",async e=>{
   const props={names:[d.name.trim()],group:d.group.trim(),timeout:+d.timeout,auth:d.auth,encoding:d.encoding};
   for(const k of ["keyref","group","timeout","auth","encoding"])delete d[k];
   d.port=+d.port;d.keep=+d.keep;d.replace=!!editing;
+  d.proxy_host=(d.proxy_host||"").trim();
+  d.proxy_port=+(d.proxy_port||0);
+  d.jump=d.jump||"";
   for(const k of ["name","user","host","key","jump"])d[k]=d[k].trim();
   try{
     await api("/api/profile",{data:d});await api("/api/prefs/sessions",{data:props});
@@ -150,13 +177,18 @@ $("#profile-form").addEventListener("submit",async e=>{
   catch(ex){$("#profile-error").textContent=ex.message;}finally{b.disabled=false;}
 });
 
+const tunnelLabels={local:"本地转发",remote:"远程转发",socks:"动态 SOCKS5"};
+function tunnelState(s){
+  if(!s)return "";
+  return s.closed?(s.failed?"启动失败":"已停止"):s.auth?"监听已就绪":"正在建立";
+}
 function showTabs(){
   els.tabs.replaceChildren();
   if(!tabs.length){els.tabs.append(node("span","终端标签将在此显示","empty-tabs"));return;}
   for(const s of tabs){
     const holder=node("div",undefined,"tab"+(s===active?" active":""));
-    const o=btn((s.kind?"⇆ ":"›_ ")+s.name+(s.closed?" · 已断开":""),()=>select(s),"tab-open");
-    o.role="tab";o.setAttribute("aria-selected",String(s===active));o.title=s.name;
+    const o=btn((s.kind?"⇆ ":"›_ ")+s.name+(s.tunnel?" · "+tunnelState(s):s.closed?" · 已断开":""),()=>select(s),"tab-open");
+    o.role="tab";o.setAttribute("aria-selected",String(s===active));o.title=s.tunnel?s.tunnel.description:s.name;
     const c=btn("×",()=>requestClose(s),"tab-close");c.title="关闭 "+s.name;
     holder.append(o,c);els.tabs.append(holder);
   }
@@ -166,16 +198,16 @@ function refreshWorkspace(){
   const p=profileOf(active);
   els.welcome.hidden=!!active;
   for(const s of tabs)s.element.hidden=active!==s;
-  els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="verify"?"核对指纹 · "+active.name:active.kind==="key-debug"?"密钥诊断 · "+active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
-    node("span",p?.host?p.user+"@"+p.host+":"+p.port:(active?.kind==="keygen"?"本机 OpenSSH":"选择一台服务器开始")));
+  els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="verify"?"核对指纹 · "+active.name:active.kind==="key-debug"?"密钥诊断 · "+active.name:active.tunnel?active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
+    node("span",active?.tunnel?active.tunnel.description:p?.host?p.user+"@"+p.host+":"+p.port:(active?.kind==="keygen"?"本机 OpenSSH":"选择一台服务器开始")));
   $("#quick").disabled=!hasShell(active);
   $("#quick").title=hasShell(active)?"单击即发送至当前终端":active&&!active.kind&&!active.closed?"正在等待 SSH 认证，认证成功后自动启用":"请先连接 SSH 终端";
   $("#term-clear").disabled=!active;
   $("#term-copy").disabled=!active?.term.hasSelection();
   $("#term-disconnect").disabled=!active||active.closed;
-  $("#status-meta").textContent=active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?(active.failed?"连接失败":"已断开"):"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "未连接";
+  $("#status-meta").textContent=active?.tunnel ? tunnelState(active) : active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?(active.failed?"连接失败":"已断开"):"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "未连接";
   $("#history-open").disabled=!active||!!active.kind;
-  $("#forward").disabled=!hasFileTools(active);
+  $("#forward").disabled=profiles.length===0;
   $("#key-debug").disabled=!active?.saved || active.kind==="keygen" || active.kind==="verify";
   for(const id of ["path","up","refresh","upload","mkdir","update-stats"])$("#"+id).disabled=!hasFileTools(active);
   for(const id of ["command-line","command-save","command-send"])$("#"+id).disabled=!hasShell(active);
@@ -225,7 +257,7 @@ async function openTab(p,forward={},custom=null){
     cursorBlink:ui.blink,scrollback:ui.scrollback,allowProposedApi:false,theme:palettes[ui.theme]});
   const addon=new FitAddon.FitAddon();term.loadAddon(addon);
   const element=node("div",undefined,"term");els.stage.append(element);term.open(element);
-  const s={name:p.name,profile:p,saved:custom?null:p.name,element,term,fit:addon,path:".",files:null,stats:null,id:null,cursor:0,closed:false,destroyed:false,kind:forward.kind||custom?.kind||"",send:Promise.resolve(),ephemeralHistory:[],draft:"",auth:false,failed:false,encoding:"utf-8",decoder:null};
+  const s={name:forward.tunnel?p.name+" · "+tunnelLabels[forward.kind]:p.name,tunnel:forward.tunnel||null,profile:p,saved:custom?null:p.name,element,term,fit:addon,path:".",files:null,stats:null,id:null,cursor:0,closed:false,destroyed:false,kind:forward.kind||custom?.kind||"",send:Promise.resolve(),ephemeralHistory:[],draft:"",auth:false,failed:false,encoding:"utf-8",decoder:null};
   tabs.push(s);select(s);fit(s);
   term.onData(text=>queueInput(s,text));
   term.onSelectionChange(()=>{if(s===active)$("#term-copy").disabled=!term.hasSelection();});
@@ -242,12 +274,15 @@ async function openTab(p,forward={},custom=null){
     addLog(s,s.kind?"任务已启动":"SSH 连接开始");
     refreshWorkspace();
     if(s.destroyed){await api("/api/session/"+s.id+"/close",{data:{}});return;}
-    note(s.kind==="keygen"?"请在本地终端为新密钥设置口令。":s.kind==="verify"?"请对照可信的服务器指纹后再确认。":s.kind==="key-debug"?"日志会显示客户端尝试的密钥。分享报错时请遮住主机、用户和文件路径。":s.kind?"转发进程已启动；状态以终端输出为准。":"SSH 进程已启动；认证状态以终端输出为准。");
+    note(s.kind==="keygen"?"请在本地终端为新密钥设置口令。":s.kind==="verify"?"请对照可信的服务器指纹后再确认。":s.kind==="key-debug"?"日志会显示客户端尝试的密钥。分享报错时请遮住主机、用户和文件路径。":s.tunnel?"正在建立隧道。若提示密码或服务器指纹，请在终端处理。":s.kind?"转发进程已启动。":"SSH 进程已启动；认证状态以终端输出为准。");
     if(!s.kind)term.writeln(custom?"LiteSSH · 密码仅用于这次验证；未受信任的主机请先核对指纹。":"LiteSSH · 正在发起 SSH 连接");
     else if(s.kind==="keygen")term.writeln("LiteSSH · 本地 ssh-keygen（不是远端服务器）。");
     else if(s.kind==="verify")term.writeln("请通过可信来源核对指纹，匹配再输入 yes。只检查指纹，不会进行密码登录；之后出现 Permission denied 是正常的。");
     else if(s.kind==="key-debug")term.writeln("LiteSSH · 仅测试公钥认证，不尝试账号密码。");
-    else term.writeln("LiteSSH · 转发进程已启动（Ctrl+C 停止）");
+    else if(s.tunnel){
+      term.writeln("LiteSSH · "+s.tunnel.description);
+      term.writeln("关闭此标签会停止隧道。");
+    }
     fit(s,active===s);poll(s);
   }catch(e){s.closed=true;s.failed=true;if(!s.destroyed){term.writeln("无法启动: "+e.message);addLog(s,"无法启动会话",true);refreshWorkspace();note(e.message,true);}}
 }
@@ -260,16 +295,35 @@ async function poll(s){
     if(s.destroyed)return;
     if(bytes.length)s.term.write(s.decoder?s.decoder.decode(bytes,{stream:true}):bytes);
     if(!s.auth&&r.headers.get("X-Lite-Authenticated")==="true"){
-      s.auth=true;s.failed=false;addLog(s,"SSH 认证成功");refreshWorkspace();
+      s.auth=true;s.failed=false;addLog(s,s.tunnel?"隧道监听已就绪":"SSH 认证成功");
+      if(s.tunnel){
+        s.term.writeln("\r\n[隧道监听已就绪；目标服务需实际访问验证]");
+        if(s===active)note(s.tunnel.description+"；监听已就绪。");
+      }
+      refreshWorkspace();
     }
     const problem=r.headers.get("X-Lite-Problem");
     if(problem && problem!==s.problem){
       s.problem=problem;s.failed=true;
-      const desc={auth:"SSH 认证失败",hostkey:"主机指纹验证失败",refused:"连接被拒绝",timeout:"连接超时",dns:"无法解析主机",agent:"尝试了过多的身份", "key-permission":"本机私钥权限不符合要求"}[problem]||"连接失败";
-      addLog(s,desc,true);note(desc+"；可用「密钥诊断」查看详细输出",true);refreshWorkspace();
+      const desc={auth:"SSH 认证失败",hostkey:"主机指纹验证失败",refused:"连接被拒绝",timeout:"连接超时",dns:"无法解析主机",agent:"尝试了过多的身份", "key-permission":"本机私钥权限不符合要求","forward-bind":"无法绑定监听端口，可能已被占用","forward-remote":"服务器没有接受远程转发"}[problem]||"连接失败";
+      addLog(s,desc,true);
+      if(s.tunnel){s.term.writeln("\r\n["+desc+"]");note(desc,true);}
+      else note(desc+"；可用「密钥诊断」查看详细输出",true);
+      refreshWorkspace();
     }
     if(r.headers.get("X-Lite-Closed")==="true"){
-      s.closed=true;if(!s.auth&&!s.kind)s.failed=true;addLog(s,s.auth?"SSH 已断开":!s.kind?"SSH 未建立或已结束":"任务已结束",!s.kind&&!s.auth);s.term.writeln(s.kind==="keygen"?"\r\n[密钥任务已结束，请回管理器检查]":"\r\n[连接已关闭]");refreshWorkspace();return;
+      s.closed=true;
+      if(s.tunnel){
+        s.failed=!s.auth||s.failed;
+        const msg=s.failed?"隧道启动失败":"隧道已停止";
+        addLog(s,msg,s.failed);s.term.writeln("\r\n["+msg+"]");
+        if(s===active&&!s.problem)note(msg,s.failed);
+      }else{
+        if(!s.auth&&!s.kind)s.failed=true;
+        addLog(s,s.auth?"SSH 已断开":!s.kind?"SSH 未建立或已结束":"任务已结束",!s.kind&&!s.auth);
+        s.term.writeln(s.kind==="keygen"?"\r\n[密钥任务已结束，请回管理器检查]":"\r\n[连接已关闭]");
+      }
+      refreshWorkspace();return;
     }
     setTimeout(()=>poll(s),s===active?48:260);
   }catch(e){
@@ -378,26 +432,50 @@ window.addEventListener("dragover",e=>e.preventDefault());
 window.addEventListener("drop",e=>e.preventDefault());
 function renderStats(s){
   els.stats.replaceChildren();
-  if(!s){els.stats.append(node("p","点击「读取状态」。支持 Linux / OpenWrt；负载是最近 1 分钟的平均值。","muted initial"));return;}
-  const grid=node("div",undefined,"metrics");
-  const mem=s.memory_total?Math.max(0,Math.min(100,Math.round((1-s.memory_available/s.memory_total)*100)))+"%":"—";
-  const uptime=s.uptime?Math.floor(s.uptime/3600)+"h "+Math.floor(s.uptime%3600/60)+"m":"—";
-  const cpu = typeof s.cpu==="number" ? s.cpu.toFixed(1)+"%" : "—";
-  const network = typeof s.rx==="number" ? "↓"+size(s.rx)+"/s ↑"+size(s.tx)+"/s" : "—";
-  for(const [label,val] of [["CPU 占用",cpu],["系统负载 · 1m",s.load],["内存占用",mem],["根分区用量",s.disk],["连续运行",uptime],["网络 · 约 1 秒",network]]){
-    const cell=node("div",undefined,"metric");cell.append(node("span",label,"label"),node("b",val||"—"));grid.append(cell);
+  const loading=!!active?.metricsPending, error=active?.metricsError;
+  if(!s){
+    els.stats.append(node("p",loading?"正在读取并采样 CPU 占用…":error||(!hasFileTools(active)?"请先打开已保存的普通 SSH 会话。监控支持 Linux / OpenWrt。":"点击「读取状态」。后台监控需要密钥或 ssh-agent。"),"muted initial"));
+    return;
   }
-  els.stats.append(grid,node("p",(s.host||"远程主机")+" · "+new Date().toLocaleTimeString("zh-CN"),"muted stats-caption"));
+  const grid=node("div",undefined,"metrics");
+  const available=Number.isFinite(s.memory_available)&&s.memory_total>0;
+  const memoryUsed=available?s.memory_total-s.memory_available:null;
+  const mem=available?memoryUsed/s.memory_total*100:null;
+  const uptime=s.uptime?Math.floor(s.uptime/3600)+"h "+Math.floor(s.uptime%3600/60)+"m":"—";
+  const network=Number.isFinite(s.rx)&&Number.isFinite(s.tx)?"↓"+size(s.rx)+"/s ↑"+size(s.tx)+"/s":"—";
+  const capacity=n=>n>=1048576?(n/1048576).toFixed(1)+" GiB":n>=1024?(n/1024).toFixed(1)+" MiB":n+" KiB";
+  for(const [label,pct,sub,digits] of [
+    ["CPU 占用",s.cpu,"最近约 1 秒",1],
+    ["内存占用",mem,available?capacity(memoryUsed)+" / "+capacity(s.memory_total)+(s.memory_estimated?"（估算）":""):"",0],
+    ["磁盘占用 · /",s.disk?.percent,s.disk?capacity(s.disk.used_kib)+" / "+capacity(s.disk.total_kib):"",0],
+  ]){
+    const cell=node("div",undefined,"metric usage-metric");
+    const valid=Number.isFinite(pct);
+    cell.append(node("span",label,"label"),node("b",valid?pct.toFixed(digits)+"%":"—"));
+    if(valid){
+      const meter=document.createElement("meter");
+      meter.min=0;meter.max=100;meter.value=Math.max(0,Math.min(100,pct));meter.setAttribute("aria-label",label);
+      cell.append(meter);
+    }
+    cell.append(node("span",valid?sub:"未能读取此指标","metric-sub"));
+    grid.append(cell);
+  }
+  const details="负载（1m） "+(s.load||"—")+" · 运行 "+uptime+" · 网络 "+network;
+  const caption=(s.host||"远程主机")+" · 采样 "+new Date(s.sampledAt).toLocaleTimeString("zh-CN");
+  els.stats.append(grid,node("p",details,"muted stats-caption"),node("p",caption+(loading?" · 正在刷新…":error?" · 上次成功采样（刷新失败）":""),"muted stats-caption"));
+  if(error)els.stats.append(node("p",error,"stats-caption stats-error"));
 }
 async function status(){
-  const s=active;if(!hasFileTools(s)||statsBusy)return;statsBusy=true;
+  const s=active;if(!hasFileTools(s)||statsBusy)return;
+  statsBusy=true;s.metricsPending=true;s.metricsError=null;renderStats(s.stats);
   try{
     const x=await api("/api/status",{data:{name:s.saved}});
-    s.stats=x;if(s===active)renderStats(x);note("服务器状态已更新。");
-  }catch(e){if(s===active)note(e.message,true);}
-  finally{statsBusy=false;}
+    s.stats={...x,sampledAt:Date.now()};if(s===active)note("服务器状态已更新。");
+  }catch(e){s.metricsError=e.message;if(s===active)note(e.message,true);}
+  finally{statsBusy=false;s.metricsPending=false;if(s===active)renderStats(s.stats);}
 }
 $("#update-stats").onclick=status;
+$("#auto-stats").onchange=()=>{if($("#auto-stats").checked&&panel==="stats"&&!$("#panel-body").hidden)status();};
 setInterval(()=>{if(panel==="stats"&&$("#auto-stats").checked&&!$("#panel-body").hidden)status();},10000);
 $("#path").addEventListener("keydown",e=>{if(e.key==="Enter")listFiles(e.target.value);});
 $("#refresh").onclick=()=>listFiles(els.path.value);
@@ -408,15 +486,51 @@ $("#collapse").onclick=()=>{
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=()=>{
   panel=b.dataset.panel;for(const id of ["files","stats","log"])$("#"+id+"-panel").hidden=panel!==id;if(panel==="log")renderLog();
   for(const q of document.querySelectorAll("[data-panel]"))q.classList.toggle("selected",q===b);
+  if(panel==="stats"&&!$("#panel-body").hidden){renderStats(active?.stats);if(!active?.stats)status();}
 };
 $("#search").oninput=showProfiles;
 $("#new").onclick=$("#start").onclick=()=>openProfile();
 $("#key-debug").onclick=()=>{const p=profileOf(active);if(p&&active?.saved)openTab(p,{kind:"key-debug"});};
-$("#forward").onclick=()=>{if(active){$("#tunnel-form").reset();$("#tunnel-dialog").showModal();}};
-$("#tunnel-form").addEventListener("submit",e=>{
+const tunnelForm=$("#tunnel-form");
+const tunnelHelp={
+  local:"在本机监听 127.0.0.1。SSH 服务器负责连接目标主机和端口。例：本机 8080 → 服务器侧 127.0.0.1:80。",
+  remote:"申请在 SSH 服务器的 127.0.0.1 上监听，由本机连接目标服务。服务器须允许远程转发；若管理员强制对外绑定，其他机器也可能访问。",
+  socks:"在本机监听 127.0.0.1。把支持 SOCKS5 的应用指向该端口，由 SSH 服务器连接应用请求的目标。"
+};
+function updateTunnelForm(resetPort){
+  const f=tunnelForm.elements, isSocks=f.kind.value==="socks";
+  for(const row of tunnelForm.querySelectorAll("[data-tunnel-target]")){
+    row.hidden=isSocks;row.querySelector("input").disabled=isSocks;
+  }
+  if(resetPort)f.listen.value=isSocks?"1080":f.kind.value==="remote"?"9090":"8080";
+  $("#tunnel-help").textContent=tunnelHelp[f.kind.value];
+  $("#tunnel-error").textContent="";
+}
+function openTunnel(p){
+  if(!profiles.length){note("请先保存一条 SSH 连接。",true);return;}
+  tunnelForm.reset();
+  const sel=tunnelForm.elements.profile;
+  sel.replaceChildren(...profiles.map(x=>new Option(x.name+" · "+x.user+"@"+x.host,x.name)));
+  if(p&&profiles.some(x=>x.name===p.name))sel.value=p.name;
+  updateTunnelForm(true);
+  $("#tunnel-dialog").showModal();
+}
+$("#forward").onclick=()=>openTunnel(profileOf(active));
+tunnelForm.elements.kind.onchange=()=>updateTunnelForm(true);
+tunnelForm.addEventListener("submit",e=>{
   if(e.submitter?.value!=="open")return;
-  e.preventDefault();const p=profileOf(active);const d=Object.fromEntries(new FormData(e.target).entries());
-  if(p){$("#tunnel-dialog").close();openTab(p,d);}
+  e.preventDefault();
+  if(tabs.length>=16){$("#tunnel-error").textContent="最多打开 16 个标签，请先关闭一个。";return;}
+  const f=tunnelForm.elements, p=profiles.find(x=>x.name===f.profile.value);
+  if(!p){$("#tunnel-error").textContent="请选择一条已保存的连接。";return;}
+  const kind=f.kind.value, listen=+f.listen.value, target=+f.target.value, host=f.host.value.trim();
+  if(kind!=="socks"&&!host){$("#tunnel-error").textContent="请输入目标主机。";return;}
+  const spec=kind==="socks"?String(listen):listen+":"+host+":"+target;
+  const description=kind==="socks"
+    ? "本机 SOCKS5 127.0.0.1:"+listen
+    : (kind==="local"?"本机":"服务器")+" 127.0.0.1:"+listen+" → "+(kind==="local"?"服务器侧 ":"本机侧 ")+(host.includes(":")&&!host.startsWith("[")?"["+host+"]":host)+":"+target;
+  $("#tunnel-dialog").close();
+  openTab(p,{kind,spec,tunnel:{description}});
 });
 $("#quick").onclick=()=>$("#quick-dialog").showModal();
 $("#quick-close").onclick=()=>$("#quick-dialog").close();
@@ -464,9 +578,10 @@ passForm.addEventListener("submit",e=>{
 $("#verify-host").onclick=()=>{
   for(const k of ["host","user","port"])if(!passForm.elements[k].reportValidity())return;
   const user=passForm.elements.user.value.trim(), host=passForm.elements.host.value.trim(), port=+passForm.elements.port.value;
-  const p={name:host,user,host,port};lastDirect=p;passDialog.close();
+  const name=$("#password-profile").value;
+  const p={name:name||host,user,host,port};lastDirect=p;passDialog.close();
   openTab(p,{},{
-    kind:"verify", request:(rows,cols)=>api("/api/verify-host",{data:{user,host,port,password:"",rows,cols}})
+    kind:"verify", request:(rows,cols)=>api("/api/verify-host",{data:{name,user,host,port,password:"",rows,cols}})
   });
 };
 const keyDialog=$("#keys-dialog"),keyError=$("#key-error");
@@ -626,6 +741,7 @@ function showMenu(p,box){
   add("连接",()=>openConnection(p));
   add("打开普通终端",()=>openConnection(p,true));
   add("编辑连接",()=>openProfile(p));
+  add("新建 SSH 隧道…",()=>openTunnel(p));
   add(prefs(p.name).favorite?"取消收藏":"加入收藏",()=>changePrefs([p.name],{favorite:!prefs(p.name).favorite}));
   add("移动到分组…",()=>moveGroup([p.name],prefs(p.name).group));
   add("复制地址",()=>copyText(p.user+"@"+p.host+":"+p.port));

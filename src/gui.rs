@@ -68,6 +68,9 @@ fn auth_details(log: &str, state: &mut AuthInfo) {
         ("Could not resolve hostname", "dns"),
         ("Too many authentication failures", "agent"),
         ("UNPROTECTED PRIVATE KEY FILE", "key-permission"),
+        ("Address already in use", "forward-bind"),
+        ("Could not request local forwarding", "forward-bind"),
+        ("remote port forwarding failed", "forward-remote"),
     ] {
         if log.contains(pattern) {
             state.problem = code;
@@ -162,23 +165,43 @@ fn new_session(
         0..0,
         ["-o".to_owned(), format!("ConnectTimeout={}", prefs.timeout)],
     );
-    let tracked = forward.is_none() && !verify_only;
+    let tcp_forward = match &forward {
+        Some((kind, spec)) if kind != "key-debug" => Some(tunnel(&[kind.clone(), spec.clone()])?),
+        _ => None,
+    };
+    let remote_port = tcp_forward
+        .as_ref()
+        .filter(|(flag, _)| flag == "-R")
+        .and_then(|(_, spec)| spec.split(':').nth(1))
+        .and_then(|port| port.parse::<u16>().ok());
+    let tracked = (forward.is_none() && !verify_only) || tcp_forward.is_some();
     let probe = if tracked {
-        // A per-session nonce, printed by OpenSSH's fixed local command after authentication.
-        // Never put remote data or user input into this command.
-        let marker = format!("__LITESSH_READY_{}__", random_id()?);
-        args.splice(
-            0..0,
-            [
-                "-o".into(),
-                "PermitLocalCommand=yes".into(),
-                "-o".into(),
-                format!("LocalCommand=echo {marker}"),
-                "-o".into(),
-                "EscapeChar=none".into(),
-            ],
-        );
-        let log = runtime_auth_log().ok();
+        // Remote forwarding is not ready until the server accepts its listener.
+        // A local callback is sufficient for normal sessions and local/SOCKS
+        // forwarding, which OpenSSH binds before executing LocalCommand.
+        let marker = if remote_port.is_some() {
+            args.splice(0..0, ["-o".into(), "PermitLocalCommand=no".into()]);
+            String::new()
+        } else {
+            let marker = format!("__LITESSH_READY_{}__", random_id()?);
+            args.splice(
+                0..0,
+                [
+                    "-o".into(),
+                    "PermitLocalCommand=yes".into(),
+                    "-o".into(),
+                    format!("LocalCommand=echo {marker}"),
+                    "-o".into(),
+                    "EscapeChar=none".into(),
+                ],
+            );
+            marker
+        };
+        let log = if remote_port.is_some() {
+            Some(runtime_auth_log()?)
+        } else {
+            runtime_auth_log().ok()
+        };
         if let Some(path) = log.as_ref().and_then(|p| p.to_str()) {
             args.splice(
                 0..0,
@@ -193,6 +216,8 @@ fn new_session(
         Some(AuthProbe {
             log,
             marker: marker.into_bytes(),
+            remote_port,
+            is_forward: tcp_forward.is_some(),
         })
     } else {
         None
@@ -216,8 +241,14 @@ fn new_session(
             "KbdInteractiveAuthentication=no".into(),
             "NumberOfPasswordPrompts=1".into(),
             "PubkeyAuthentication=no".into(),
+            p.proxy
+                .as_ref()
+                .map_or(Ok("ProxyCommand=none".into()), |proxy| {
+                    proxy.ssh_option(&p.host, p.port)
+                })?,
             "ProxyJump=none".into(),
-            "ProxyCommand=none".into(),
+            "ControlMaster=no".into(),
+            "ControlPath=none".into(),
             "CanonicalizeHostname=no".into(),
             format!("HostName={}", p.host),
             format!("ConnectTimeout={}", prefs.timeout),
@@ -250,8 +281,14 @@ fn new_session(
             "PreferredAuthentications=none".into(),
             "NumberOfPasswordPrompts=0".into(),
             "PubkeyAuthentication=no".into(),
+            p.proxy
+                .as_ref()
+                .map_or(Ok("ProxyCommand=none".into()), |proxy| {
+                    proxy.ssh_option(&p.host, p.port)
+                })?,
             "ProxyJump=none".into(),
-            "ProxyCommand=none".into(),
+            "ControlMaster=no".into(),
+            "ControlPath=none".into(),
             "CanonicalizeHostname=no".into(),
             format!("HostName={}", p.host),
             format!("ConnectTimeout={}", prefs.timeout),
@@ -275,13 +312,18 @@ fn new_session(
             ],
         );
         args.push("-tt".into());
-    } else if let Some((kind, spec)) = forward {
-        let (flag, spec) = tunnel(&[kind, spec])?;
+    } else if let Some((flag, spec)) = tcp_forward {
         args.extend([
             "-N".into(),
             "-T".into(),
             "-o".into(),
             "ExitOnForwardFailure=yes".into(),
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "ControlPath=none".into(),
+            "-o".into(),
+            "GatewayPorts=no".into(),
             flag,
             spec,
         ]);
@@ -303,6 +345,17 @@ fn new_session(
 struct AuthProbe {
     log: Option<PathBuf>,
     marker: Vec<u8>,
+    remote_port: Option<u16>,
+    is_forward: bool,
+}
+fn remote_forward_ready(log: &str, port: u16) -> bool {
+    let prefix = format!("remote forward success for: listen 127.0.0.1:{port},");
+    log.lines().any(|line| {
+        let line = line.trim_start();
+        line.strip_prefix("debug1: ")
+            .unwrap_or(line)
+            .starts_with(&prefix)
+    })
 }
 fn runtime_auth_log() -> Res<PathBuf> {
     let dir = profiles()?
@@ -407,13 +460,14 @@ fn pty_command(
     }));
     let auth = Arc::new(Mutex::new(AuthInfo::default()));
     let mut marker = MarkerFilter::default();
-    let log = if let Some(probe) = probe {
-        marker = MarkerFilter::new(probe.marker);
-        probe.log
-    } else {
-        None
-    };
-    if let Some(log) = log {
+    if let Some(AuthProbe {
+        log: Some(log),
+        marker: marker_bytes,
+        remote_port,
+        is_forward,
+    }) = probe
+    {
+        marker = MarkerFilter::new(marker_bytes);
         let a = auth.clone();
         let o = out.clone();
         thread::spawn(move || {
@@ -422,7 +476,17 @@ fn pty_command(
                     if let Ok(f) = fs::File::open(&log) {
                         let mut buf = Vec::new();
                         let _ = f.take(262144).read_to_end(&mut buf);
-                        auth_details(&String::from_utf8_lossy(&buf), &mut a.lock().unwrap());
+                        let data = String::from_utf8_lossy(&buf);
+                        let mut info = a.lock().unwrap();
+                        auth_details(&data, &mut info);
+                        if let Some(port) = remote_port {
+                            info.connected = remote_forward_ready(&data, port);
+                        } else if is_forward {
+                            info.connected = data
+                                .lines()
+                                .any(|line| line == "debug1: Entering interactive session.")
+                                && info.problem.is_empty();
+                        }
                     }
                 }
                 if o.lock().unwrap().closed {
@@ -437,6 +501,8 @@ fn pty_command(
                 thread::sleep(Duration::from_millis(150));
             }
         });
+    } else if let Some(probe) = probe {
+        marker = MarkerFilter::new(probe.marker);
     }
     let o = out.clone();
     let state = auth.clone();
@@ -510,7 +576,11 @@ fn term_output(s: &Session, cursor: u64) -> Http {
 }
 
 fn info(name: &str, p: &Profile) -> Value {
-    json!({"name":name,"user":p.user,"host":p.host,"port":p.port,"key":p.key,"jump":p.jump,"keep":p.keep})
+    let proxy = p
+        .proxy
+        .as_ref()
+        .map(|p| json!({"kind":p.kind,"host":p.host,"port":p.port}));
+    json!({"name":name,"user":p.user,"host":p.host,"port":p.port,"key":p.key,"jump":p.jump,"keep":p.keep,"proxy":proxy})
 }
 fn all_profiles() -> Res<Vec<Value>> {
     let mut v = Vec::new();
@@ -546,6 +616,12 @@ struct Save {
     jump: String,
     keep: u16,
     replace: bool,
+    #[serde(default)]
+    proxy_kind: String,
+    #[serde(default)]
+    proxy_host: String,
+    #[serde(default)]
+    proxy_port: u16,
 }
 #[derive(Deserialize)]
 struct Open {
@@ -567,6 +643,35 @@ struct PasswordOpen {
     cols: u16,
     #[serde(default)]
     name: String,
+}
+fn password_profile(
+    name: &str,
+    user: String,
+    host: String,
+    port: u16,
+) -> Res<(Profile, Option<String>)> {
+    if port == 0 {
+        return Err(err("端口必须为 1–65535"));
+    }
+    let mut result = Profile {
+        user,
+        host,
+        port,
+        ..Profile::default()
+    };
+    if name.is_empty() {
+        return Ok((result, None));
+    }
+    let name = alias(name)?;
+    let saved = load(&name)?;
+    if result.user != saved.user || result.host != saved.host || result.port != saved.port {
+        return Err(err("目标与保存的连接不一致；请重新选择连接，或选临时连接"));
+    }
+    if !saved.jump.is_empty() {
+        return Err(err("带 SSH 跳板的连接请从终端交互输入密码，或改用密钥"));
+    }
+    result.proxy = saved.proxy;
+    Ok((result, Some(name)))
 }
 #[derive(Deserialize)]
 struct KeyStart {
@@ -687,6 +792,13 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             if !a.jump.is_empty() {
                 v.extend(["-J".into(), a.jump]);
             }
+            if !a.proxy_kind.is_empty() {
+                let endpoint = hostname(&a.proxy_host)?;
+                v.extend([
+                    "--proxy".into(),
+                    format!("{} {endpoint} {}", a.proxy_kind, a.proxy_port),
+                ]);
+            }
             if a.replace {
                 v.push("--replace".into());
             }
@@ -750,15 +862,7 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
                 return Err(err("核对主机指纹时请不要发送密码"));
             }
             let (user, host) = destination(&format!("{}@{}", a.user, a.host))?;
-            if a.port == 0 {
-                return Err(err("端口必须为 1–65535"));
-            }
-            let p = Profile {
-                user,
-                host,
-                port: a.port,
-                ..Profile::default()
-            };
+            let (p, _) = password_profile(&a.name, user, host, a.port)?;
             let mut sessions = app.sessions.lock().unwrap();
             if sessions.len() >= MAX_SESSIONS {
                 return Err(err("最多同时打开 16 个会话"));
@@ -784,26 +888,7 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             let a = a?;
             let secret = Secret(a.password);
             let (user, host) = destination(&format!("{}@{}", a.user, a.host))?;
-            if a.port == 0 {
-                return Err(err("端口必须为 1–65535"));
-            }
-            let saved = if a.name.is_empty() {
-                None
-            } else {
-                let n = alias(&a.name)?;
-                let p = load(&n)?;
-                if user == p.user && host == p.host && a.port == p.port && p.jump.is_empty() {
-                    Some(n)
-                } else {
-                    None
-                }
-            };
-            let p = Profile {
-                user,
-                host,
-                port: a.port,
-                ..Profile::default()
-            };
+            let (p, saved) = password_profile(&a.name, user, host, a.port)?;
             let mut sessions = app.sessions.lock().unwrap();
             if sessions.len() >= MAX_SESSIONS {
                 return Err(err("最多同时打开 16 个会话"));
@@ -1152,9 +1237,10 @@ fn background(p: &Profile) -> Res<(Command, Vec<String>)> {
 }
 fn stats(p: &Profile) -> Res<Value> {
     let (mut cmd, args) = background(p)?;
-    let query = r#"printf 'HOST '; hostname; printf 'UP '; cat /proc/uptime; printf 'LOAD '; cat /proc/loadavg
+    let query = r#"export LC_ALL=C
+printf 'HOST '; hostname; printf 'UP '; cat /proc/uptime; printf 'LOAD '; cat /proc/loadavg
 awk '/^MemTotal:|^MemAvailable:|^MemFree:/ {print $1, $2}' /proc/meminfo
-df -Pk / | tail -n 1
+df -Pk / | awk 'NR>1 && $NF=="/" && $(NF-1) ~ /^[0-9]+%$/ { print "DISK", $(NF-4), $(NF-3), $(NF-1) }'
 sample() {
   awk '/^cpu / {print "CPU", $2+$3+$4+$5+$6+$7+$8+$9, $5+$6; exit}' /proc/stat
   awk -F: 'NR>2 {name=$1; gsub(/^[[:space:]]+/, "", name); if(name=="lo") next; sub(/^[[:space:]]+/, "", $2); split($2, f, /[[:space:]]+/); rx+=f[1]; tx+=f[9]} END {printf "NET %.0f %.0f\n", rx, tx}' /proc/net/dev
@@ -1171,14 +1257,17 @@ sample; sleep 1; sample"#;
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let output = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_stats(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_stats(output: &str) -> Value {
     let mut host = "";
     let mut up = 0.0;
     let mut load = "-";
     let mut total = 0_u64;
-    let mut avail = 0_u64;
-    let mut free = 0_u64;
-    let mut disk = "-";
+    let mut avail = None;
+    let mut free = None;
+    let mut disk = None;
     let mut cpu = Vec::new();
     let mut net = Vec::new();
     for l in output.lines() {
@@ -1195,9 +1284,9 @@ sample; sleep 1; sample"#;
         } else if let Some(x) = l.strip_prefix("MemTotal: ") {
             total = x.parse().unwrap_or(0);
         } else if let Some(x) = l.strip_prefix("MemAvailable: ") {
-            avail = x.parse().unwrap_or(0);
+            avail = x.parse::<u64>().ok();
         } else if let Some(x) = l.strip_prefix("MemFree: ") {
-            free = x.parse().unwrap_or(0);
+            free = x.parse::<u64>().ok();
         } else if let Some(x) = l.strip_prefix("CPU ") {
             if let Some((a, b)) = pair_numbers(x) {
                 cpu.push((a, b));
@@ -1206,17 +1295,24 @@ sample; sleep 1; sample"#;
             if let Some((a, b)) = pair_numbers(x) {
                 net.push((a, b));
             }
-        } else if let Some(x) = l
-            .split_whitespace()
-            .rev()
-            .nth(1)
-            .filter(|s| s.ends_with('%'))
-        {
-            disk = x;
+        } else if let Some(x) = l.strip_prefix("DISK ") {
+            let mut fields = x.split_whitespace();
+            if let (Some(blocks), Some(used), Some(percent)) = (
+                fields.next().and_then(|v| v.parse::<u64>().ok()),
+                fields.next().and_then(|v| v.parse::<u64>().ok()),
+                fields
+                    .next()
+                    .and_then(|v| v.strip_suffix('%'))
+                    .and_then(|v| v.parse::<u32>().ok()),
+            ) {
+                if blocks > 0 && used <= blocks {
+                    disk = Some(json!({"total_kib":blocks,"used_kib":used,"percent":percent}));
+                }
+            }
         }
     }
     let cpu = match cpu.as_slice() {
-        [(t1, i1), (t2, i2), ..] if t2 > t1 => {
+        [(t1, i1), (t2, i2), ..] if t2 > t1 && i2 >= i1 => {
             Some((1.0 - ((i2 - i1) / (t2 - t1))).clamp(0.0, 1.0) * 100.0)
         }
         _ => None,
@@ -1225,9 +1321,29 @@ sample; sleep 1; sample"#;
         [(r1, t1), (r2, t2), ..] => (Some((r2 - r1).max(0.0)), Some((t2 - t1).max(0.0))),
         _ => (None, None),
     };
-    Ok(
-        json!({"host":host,"cpu":cpu,"rx":rx,"tx":tx,"uptime":up,"load":load,"memory_total":total,"memory_available":if avail>0{avail}else{free},"disk":disk}),
-    )
+    let memory_available = avail.or(free).filter(|a| total > 0 && *a <= total);
+    json!({"host":host,"cpu":cpu,"rx":rx,"tx":tx,"uptime":up,"load":load,"memory_total":total,"memory_available":memory_available,"memory_estimated":avail.is_none() && memory_available.is_some(),"disk":disk})
+}
+
+#[cfg(test)]
+#[test]
+fn metrics_distinguish_unavailable_from_zero() {
+    let s = parse_stats(
+        "CPU 100 80\nCPU 200 160\nMemTotal: 1024\nMemAvailable: 0\nMemFree: 5\nDISK 1000 300 31%\n",
+    );
+    assert!((s["cpu"].as_f64().unwrap() - 20.0).abs() < 0.001);
+    assert_eq!(s["memory_available"], 0);
+    assert_eq!(s["memory_estimated"], false);
+    assert_eq!(s["disk"]["percent"], 31);
+    let missing = parse_stats("MemTotal: 1024\nDISK 0 0 0%\n");
+    assert!(
+        missing["cpu"].is_null()
+            && missing["disk"].is_null()
+            && missing["memory_available"].is_null()
+    );
+    let estimate = parse_stats("MemTotal: 1024\nMemFree: 128\n");
+    assert_eq!(estimate["memory_available"], 128);
+    assert_eq!(estimate["memory_estimated"], true);
 }
 
 fn pair_numbers(s: &str) -> Option<(f64, f64)> {
@@ -1335,7 +1451,7 @@ impl Sftp {
             id: 0,
         };
         s.send(&[1, 0, 0, 0, 3])?;
-        let r=s.recv().map_err(|_|err("SFTP 未连接：先在终端接受已核对的主机指纹，再使用密钥或 ssh-agent；服务器须支持 SFTP。"))?;
+        let r=s.recv().map_err(|_|err("SFTP 未连接：请检查连接和代理，在终端核对主机指纹；后台需使用密钥或 ssh-agent，服务器须支持 SFTP。"))?;
         if r.first() != Some(&2) || read32(&mut &r[1..])? != 3 {
             return Err(err("服务器未提供 SFTP v3"));
         }
@@ -1492,6 +1608,19 @@ mod auth_tests {
         assert_eq!(m.take(b"DY_123__\r"), (Vec::new(), true));
         assert_eq!(m.take(b"\nroot$ "), (b"root$ ".to_vec(), false));
     }
+    #[test]
+    fn waits_for_exact_remote_listener_confirmation() {
+        let connected = "debug1: Authenticated to testhost using publickey.";
+        let accepted =
+            "debug1: remote forward success for: listen 127.0.0.1:8092, connect 127.0.0.1:80";
+        let refused =
+            "debug1: remote forward failure for: listen 127.0.0.1:8092, connect 127.0.0.1:80";
+        assert!(!remote_forward_ready(connected, 8092));
+        assert!(!remote_forward_ready(refused, 8092));
+        assert!(!remote_forward_ready(accepted, 809));
+        assert!(remote_forward_ready(accepted, 8092));
+    }
+
     #[test]
     fn partial_marker_is_not_authentication() {
         let mut m = MarkerFilter::new(b"__READY_123__".to_vec());
