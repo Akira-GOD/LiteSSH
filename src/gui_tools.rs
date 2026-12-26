@@ -554,6 +554,66 @@ pub fn import_key(app: &App, input: PasteKey) -> Res<Value> {
     Ok(json!({"name":name,"path":path_text}))
 }
 
+// A workspace is a list of references, never a serialization of a live PTY,
+// command buffer, credential or connection target.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "name",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
+enum TabRef {
+    Ssh(String),
+    Local(String),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Workspace {
+    layout: String,
+    tabs: Vec<TabRef>,
+    #[serde(default = "equal_split")]
+    split: [u8; 2],
+    active: usize,
+    visible: Vec<usize>,
+}
+
+fn equal_split() -> [u8; 2] {
+    [50, 50]
+}
+
+fn capacity(layout: &str) -> usize {
+    match layout {
+        "single" => 1,
+        "rows" | "columns" => 2,
+        "grid" => 4,
+        _ => 0,
+    }
+}
+
+impl Workspace {
+    fn valid(&self) -> bool {
+        let n = self.tabs.len();
+        (1..=MAX_SESSIONS).contains(&n)
+            && self.split.iter().all(|n| (25..=75).contains(n))
+            && self.active < n
+            && self.visible.contains(&self.active)
+            && self.visible.len() <= capacity(&self.layout)
+            && self
+                .visible
+                .iter()
+                .enumerate()
+                .all(|(i, &index)| index < n && !self.visible[..i].contains(&index))
+            && self.tabs.iter().all(|tab| match tab {
+                TabRef::Ssh(name) => alias(name).is_ok(),
+                TabRef::Local(name) => {
+                    matches!(name.as_str(), "powershell" | "cmd" | "bash" | "sh")
+                }
+            })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
@@ -561,6 +621,8 @@ pub struct UiPrefs {
     pub font: u16,
     pub blink: bool,
     pub scrollback: u16,
+    pub layout: String,
+    workspace: Option<Workspace>,
 }
 impl Default for UiPrefs {
     fn default() -> Self {
@@ -569,6 +631,8 @@ impl Default for UiPrefs {
             font: 14,
             blink: true,
             scrollback: 3500,
+            layout: "single".into(),
+            workspace: None,
         }
     }
 }
@@ -609,12 +673,18 @@ pub fn write_ui(app: &App, p: UiPrefs) -> Res<()> {
     if !matches!(p.theme.as_str(), "dark" | "light")
         || !(11..=25).contains(&p.font)
         || p.scrollback > 15000
+        || capacity(&p.layout) == 0
+        || p.workspace.as_ref().is_some_and(|plan| !plan.valid())
     {
         return Err(err("显示设置超出可用范围"));
     }
     let mut r = app.records.lock().unwrap();
-    r.ui = p;
-    persist(&r)
+    let previous = std::mem::replace(&mut r.ui, p);
+    if let Err(e) = persist(&r) {
+        r.ui = previous;
+        return Err(e);
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 pub struct SessionChange {
@@ -676,4 +746,26 @@ pub fn update_session_prefs(app: &App, c: SessionChange) -> Res<()> {
         }
     }
     persist(&r)
+}
+
+#[test]
+fn workspace_contains_only_profile_and_shell_references() {
+    let item = json!({"type":"ssh","name":"server"});
+    let mut plan = json!({"layout":"columns","tabs":[item,{"type":"local","name":"cmd"}],"active":1,"visible":[0,1]});
+    let valid = |v: &Value| serde_json::from_value::<Workspace>(v.clone()).is_ok_and(|p| p.valid());
+    assert!(valid(&plan));
+    plan["split"] = json!([24, 75]);
+    assert!(!valid(&plan));
+    plan["split"] = json!([25, 75]);
+    assert!(valid(&plan));
+    plan["visible"] = json!([1, 1]);
+    assert!(!valid(&plan));
+    plan["visible"] = json!([1, 2]);
+    assert!(!valid(&plan));
+    plan["visible"] = json!([0, 1]);
+    plan["tabs"][1]["name"] = json!("unknown");
+    assert!(!valid(&plan));
+    plan["tabs"][1]["name"] = json!("cmd");
+    plan["tabs"][0]["password"] = json!("unexpected");
+    assert!(!valid(&plan));
 }

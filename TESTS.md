@@ -1,4 +1,49 @@
-# LiteSSH Desktop 2.5.5 验证记录
+# LiteSSH Desktop 验证记录
+
+## 2.6.0 多终端工作区
+
+在 Linux 上使用 Rust 1.92、Node.js 24 和 Chromium 运行。Rust 的两个可执行目标各通过 21 项测试，其中包含同一套共享模块测试。前端通过 6 项单元测试和一套端到端场景。
+
+```sh
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+node --test tests/workspace.test.mjs
+cargo build --locked --bins
+```
+
+### Linux 桌面联调
+
+需要系统 OpenSSH 客户端、Bash、Python 3.10+、AsyncSSH、Playwright 和 Chromium。在仓库根目录执行以下命令。使用已有 Chromium 时可以设置 `CHROMIUM` 指向其可执行文件，省略浏览器安装步骤。
+
+```sh
+python3 -m venv /tmp/litessh-test
+. /tmp/litessh-test/bin/activate
+python -m pip install asyncssh playwright
+python -m playwright install chromium
+python tests/desktop_smoke.py
+```
+
+- 测试在临时目录中创建独立的身份密钥、已知主机文件、连接配置和 SFTP 根目录，仅连接回环地址上的临时 SSH 服务。SSH 命令由测试服务回显，监控使用固定采样值，文件上传、下载和本地 Shell 均实际运行。
+- 验证本地 PTY 不能请求远程文件、监控和 SSH 命令接口。检查切换窗格时输入目标、草稿和目录筛选隔离，验证命令历史填入后保持编辑焦点。
+- 检查分屏切换、分隔线键盘调整和复位、查找计数、命令面板、粘贴预览、专注模式、深浅主题、窄窗口及批量关闭确认。
+- 在多文件上传中切换窗格，核对两份文件及下载内容。队列单元测试另覆盖取消、失败重试和断开清理。
+- 保存工作区后重载页面，先取消再确认恢复，检查活动终端、窗格比例和未重放旧命令。清除工作区后再次重载，确认恢复入口消失。
+- 在 760 × 520 视口模拟 Windows 窗口桥接，检查最小化、最大化和关闭消息，验证取消退出不会发送确认消息。
+
+### Windows x64
+
+使用 MinGW-w64 交叉编译，两个目标的 Clippy 检查与发布模式构建通过。
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+cargo build --locked --bins --release --target x86_64-pc-windows-gnu
+```
+
+原生 WebView2、PowerShell 和 CMD 的 ConPTY 输入、中文输入法、系统剪贴板、CNG 密码库及自动更新仍需在 Windows 实机验证。GNU 便携包需要同目录的 x64 WebView2Loader.dll，不可作为旧版的单 EXE 更新资产。
+
+## 2.5.5 及更早版本
 
 - Rust 单元测试、格式检查和 Clippy 通过，Linux 与 Windows x64 两种成品已构建。
 - Chromium 界面联调通过：深浅主题切换和刷新后保留、字号设置、分组、右键收藏、多选打开两个真实 SSH 会话、认证状态、连接日志和本地清屏。
