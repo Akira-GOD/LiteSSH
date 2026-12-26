@@ -26,7 +26,7 @@
   <div id="scope" class="scope">未连接<span>新建终端或选择左侧会话</span></div>
   <div class="toolbar-actions">
     <button class="tool" id="term-search" disabled title="查找终端内容 (Ctrl+Shift+F)" aria-label="查找终端内容" data-icon="search"></button>
-    <button class="tool" id="term-copy" disabled title="复制选中的终端文字" aria-label="复制选中内容" data-icon="copy"></button>
+    <button class="tool" id="term-copy" disabled title="复制选中的终端文字 (Ctrl+C / Ctrl+Shift+C)" aria-label="复制选中内容" data-icon="copy"></button>
     <button class="tool" id="term-clear" disabled title="清屏" aria-label="清屏" data-icon="clear"></button>
     <button class="tool" id="term-reopen" disabled title="复制会话或重新连接" aria-label="复制会话或重新连接" data-icon="reopen"></button>
     <button class="tool" id="term-disconnect" disabled title="断开并关闭" aria-label="断开并关闭" data-icon="power"></button>
@@ -130,7 +130,7 @@
 <div class="dialog-end"><button value="cancel" formnovalidate>取消</button><button class="primary" value="open">启动隧道</button></div>
 </form></dialog>
 <dialog id="quick-dialog"><div class="dialog-head"><div><span class="eyebrow">COMMAND PALETTE</span><h2>快捷命令</h2></div><button id="quick-close" aria-label="关闭">×</button></div><p class="muted">点击即发送并执行，仅作用于当前已认证终端。请确认终端停在 Shell 提示符。</p><div id="quick-commands"></div></dialog>
-<dialog id="password-dialog"><form id="password-form" method="dialog" autocomplete="off"><div class="dialog-head"><div><span class="eyebrow">QUICK CONNECT</span><h2>用户名和密码直连</h2></div><button value="cancel" formnovalidate aria-label="关闭">×</button></div><div class="form-grid"><label class="wide">已保存连接（可选）<select id="password-profile"><option value="">临时连接，不保存地址</option></select></label><label>用户名<input name="user" required value="root" autocomplete="off"></label><label>端口<input name="port" type="number" min="1" max="65535" value="22" required></label><label class="wide">主机地址<input name="host" required placeholder="192.168.1.2"></label><label class="wide">SSH 密码<input name="password" required maxlength="512" type="password" autocomplete="new-password"><small id="direct-saved-password" hidden>已加密保存，留空使用已保存的密码。</small></label></div><p class="muted">首次连接先核对主机指纹。选择已保存连接时沿用其代理；手动输入的密码只用于本次连接，不会发送给 SSH 跳板机。</p><div class="dialog-end"><button id="verify-host" type="button">先核对指纹</button><button value="cancel" formnovalidate>取消</button><button class="primary" value="connect">立即连接</button></div></form></dialog>
+<dialog id="password-dialog"><form id="password-form" method="dialog" autocomplete="off"><div class="dialog-head"><div><span class="eyebrow">QUICK CONNECT</span><h2>用户名和密码直连</h2></div><button value="cancel" formnovalidate aria-label="关闭">×</button></div><div class="form-grid"><label class="wide">已保存连接（可选）<select id="password-profile"><option value="">临时连接，不保存地址</option></select></label><label>用户名<input name="user" required value="root" autocomplete="off"></label><label>端口<input name="port" type="number" min="1" max="65535" value="22" required></label><label class="wide">主机地址<input name="host" required placeholder="192.168.1.2"></label><label class="wide">SSH 密码<input name="password" required maxlength="512" type="password" autocomplete="new-password"><small id="direct-saved-password" hidden>已加密保存，留空使用已保存的密码。</small></label></div><p class="muted">首次连接会显示主机指纹，确认后继续登录。选择已保存连接时沿用其代理；手动输入的密码只用于本次连接，不会发送给 SSH 跳板机。</p><div class="dialog-end"><button value="cancel" formnovalidate>取消</button><button class="primary" value="connect">立即连接</button></div></form></dialog>
 <dialog id="keys-dialog" class="large-dialog"><div class="dialog-head"><div><span class="eyebrow">KEY MANAGER</span><h2>SSH 密钥管理器</h2></div><button id="keys-close" aria-label="关闭">×</button></div><p class="muted">登记私钥路径，生成新密钥或复制公钥。移除引用不会删文件。</p><div class="key-form"><button id="keys-paste" type="button" class="primary">粘贴私钥…</button></div><div id="keys-list" class="record-list"></div><form id="key-add" class="key-form"><input name="name" required maxlength="60" placeholder="密钥名称" aria-label="密钥名称"><input name="path" required placeholder="已有私钥的绝对路径" aria-label="已有私钥的绝对路径"><button>登记</button></form><form id="key-gen" class="key-form"><input name="name" required maxlength="60" placeholder="新密钥名称" aria-label="新密钥名称"><button class="primary">生成 Ed25519</button></form><p class="muted">生成时在本地终端设置密钥口令。</p><p id="key-error" class="errorline" role="alert"></p></dialog>
 <dialog id="history-dialog" class="large-dialog"><div class="dialog-head"><div><span class="eyebrow">COMMAND HISTORY</span><h2>历史命令</h2></div><button id="history-close" aria-label="关闭">×</button></div><p class="muted">只记录从命令栏发送并勾选「记入历史」的命令，不记录终端键入内容。</p><div class="history-tools"><input id="history-filter" placeholder="搜索历史" aria-label="搜索历史"><button id="history-clear">清空当前连接历史</button></div><div id="history-list" class="record-list"></div></dialog>
 <dialog id="paste-dialog" class="large-dialog"><form id="paste-form" method="dialog" autocomplete="off"><div class="dialog-head"><div><span class="eyebrow">LOCAL PRIVATE KEY</span><h2>粘贴 SSH 私钥</h2></div><button value="cancel" formnovalidate aria-label="关闭">×</button></div><div class="form-grid"><label class="wide">密钥名称<input name="keyname" required maxlength="60" placeholder="例如 N1 登录密钥"></label><label class="wide">完整私钥<textarea name="contents" required maxlength="32768" rows="7" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" autocomplete="off" autocapitalize="none" spellcheck="false"></textarea></label></div><p class="muted">把 BEGIN、正文和 END 一起粘贴。私钥只保存在当前电脑，未加口令的原私钥不会自动加密。不要粘贴 .pub 公钥或 GitHub 登录密码。</p><p id="paste-error" class="errorline" role="alert"></p><div class="dialog-end"><button id="paste-show" type="button">显示文本</button><button value="cancel" formnovalidate>取消</button><button class="primary" value="import">导入私钥</button></div></form></dialog>
@@ -145,6 +145,28 @@
 <label id="app-prompt-copy-row" hidden>SSH 公钥<textarea id="app-prompt-copy" rows="3" readonly spellcheck="false"></textarea></label>
 <div class="dialog-end"><button id="app-prompt-cancel" value="cancel" autofocus>取消</button><button id="app-prompt-action" class="primary" value="accept">确定</button></div>
 </form></dialog>
+<div id="terminal-menu" class="context-menu" role="menu" aria-label="终端文字" hidden>
+  <button type="button" role="menuitem" data-action="copy">复制选中内容 <kbd>Ctrl+C</kbd></button>
+  <button type="button" role="menuitem" data-action="select">全选</button>
+  <button type="button" role="menuitem" data-action="all">复制全部输出</button>
+</div>
+<dialog id="ssh-question" aria-labelledby="ssh-title" aria-describedby="ssh-message">
+  <form method="dialog" autocomplete="off">
+    <div class="dialog-head"><div><span class="eyebrow">SSH</span><h2 id="ssh-title"></h2></div></div>
+    <strong id="ssh-destination"></strong>
+    <div id="ssh-host-details" hidden>
+      <div id="ssh-host" dir="ltr"></div>
+      <div class="fingerprint-label"><span id="ssh-algorithm"></span><button id="ssh-copy" type="button">复制指纹</button></div>
+      <code id="ssh-fingerprint" dir="ltr"></code>
+    </div>
+    <p id="ssh-message"></p>
+    <label id="ssh-input-row" hidden>验证信息<input type="password" id="ssh-answer" maxlength="1024" autocomplete="off" required></label>
+    <div class="dialog-end">
+      <button id="ssh-decline" value="cancel" formnovalidate autofocus>取消</button>
+      <button id="ssh-accept" value="accept" class="primary">信任并连接</button>
+    </div>
+  </form>
+</dialog>
 <div id="tab-menu" class="context-menu" role="menu" hidden></div>
 <dialog id="palette" aria-label="命令面板">
   <div class="palette-input"><span data-icon="search"></span><input id="palette-query" role="combobox" aria-label="搜索会话与操作" aria-expanded="true" aria-controls="palette-items" aria-autocomplete="list" placeholder="搜索标签、连接、本地终端或操作…" autocomplete="off" spellcheck="false" autofocus><kbd>Esc</kbd></div>

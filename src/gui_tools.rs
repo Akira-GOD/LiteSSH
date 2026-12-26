@@ -19,27 +19,39 @@ pub struct AskVars {
     pub token: String,
 }
 
-// Only OpenSSH's password prompt can consume this capability. No password in args/env.
+// The GUI uses an isolated callback for each foreground SSH process. The
+// background password helper has no way to request a trust decision.
 pub fn askpass_mode() -> Option<i32> {
-    let token = env::var("LITESSH_ASKPASS_ID").ok()?;
+    let interactive = env::var("LITESSH_PROMPT_ID").ok();
+    let token = interactive
+        .clone()
+        .or_else(|| env::var("LITESSH_ASKPASS_ID").ok())?;
     let prompt = env::args().nth(1).unwrap_or_default();
     let expect = env::var("LITESSH_ASKPASS_PROMPT_VALUE").unwrap_or_default();
-    if expect.is_empty()
-        || !prompt.trim_end().eq_ignore_ascii_case(&expect)
-        || token.len() != 48
+    if token.len() != 48
         || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || prompt.is_empty()
+        || prompt.len() > 16384
+        || (interactive.is_none()
+            && (expect.is_empty() || !prompt.trim_end().eq_ignore_ascii_case(&expect)))
     {
         return Some(1);
     }
+    let (route, payload, timeout) = if interactive.is_some() {
+        ("/_prompt", prompt.as_bytes(), 125)
+    } else {
+        ("/_ask", &[][..], 5)
+    };
     let write = || -> Res<()> {
         let addr: SocketAddr = env::var("LITESSH_ASKPASS_HOST")?.parse()?;
         if !addr.ip().is_loopback() {
             return Err(err("askpass 只允许本机地址"));
         }
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        s.set_read_timeout(Some(Duration::from_secs(timeout)))?;
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
-        write!(s,"POST /_ask HTTP/1.1\r\nHost: {addr}\r\nX-Lite-Ask: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        write!(s,"POST {route} HTTP/1.1\r\nHost: {addr}\r\nX-Lite-Ask: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",payload.len())?;
+        s.write_all(payload)?;
         let mut r = Vec::new();
         (&mut s).take(16385).read_to_end(&mut r)?;
         let sep = r.windows(4).position(|w| w == b"\r\n\r\n");
@@ -108,22 +120,26 @@ pub fn ask_reply(app: &App, req: Request) {
     }) {
         // This one-use capability is consumed before responding. The session's
         // retained copy is never sent to its WebView and drops on disconnect.
-        let bytes = a.secret.0.as_bytes().to_vec();
-        // zeroize response-owned bytes after the socket write, including send-failure paths
-        let r = ScrubReader { bytes, offset: 0 };
-        let len = r.bytes.len();
-        let mut res = Response::new(
-            StatusCode(200),
-            vec![Header::from_bytes("Cache-Control", "no-store").unwrap()],
-            r,
-            Some(len),
-            None,
-        );
-        res.add_header(Header::from_bytes("Content-Type", "application/octet-stream").unwrap());
-        let _ = req.respond(res);
+        send_answer(req, &a.secret.0);
     } else {
         Http::error(403, "密码请求无效或已过期").send(req);
     }
+}
+
+pub(super) fn send_answer(req: Request, answer: &str) {
+    let bytes = answer.as_bytes().to_vec();
+    // zeroize response-owned bytes after the socket write, including send-failure paths
+    let r = ScrubReader { bytes, offset: 0 };
+    let len = r.bytes.len();
+    let mut res = Response::new(
+        StatusCode(200),
+        vec![Header::from_bytes("Cache-Control", "no-store").unwrap()],
+        r,
+        Some(len),
+        None,
+    );
+    res.add_header(Header::from_bytes("Content-Type", "application/octet-stream").unwrap());
+    let _ = req.respond(res);
 }
 
 struct ScrubReader {
@@ -359,7 +375,7 @@ pub fn keygen(app: &App, name: String, rows: u16, cols: u16) -> Res<Value> {
         },
         false,
     )?;
-    let s = match pty_command(cmd, dims(rows, cols), None, "utf-8".into(), None) {
+    let s = match pty_command(cmd, dims(rows, cols), None, "utf-8".into(), None, None) {
         Ok(s) => s,
         Err(e) => {
             let _ = forget_key(app, &name);

@@ -14,6 +14,139 @@ import asyncssh
 from playwright.async_api import async_playwright, expect
 
 
+async def check_trust(page, known_hosts, hostkey, port, logins, identity, clientkey):
+    loc = page.locator
+    await expect(loc("#local-shells button").first).to_be_visible()
+    pin = hostkey.get_fingerprint("sha256")
+
+    async def direct():
+        await loc("#password-open").click()
+        await loc("#password-profile").select_option("")
+        for name, value in {
+            "user": "tester",
+            "host": "127.0.0.1",
+            "port": str(port),
+            "password": "only-for-this-test",
+        }.items():
+            await loc(f'#password-form [name="{name}"]').fill(value)
+        await loc('#password-form [value="connect"]').click()
+
+    async def dismiss():
+        await loc(".tab-close").first.click()
+        if await loc("#app-prompt").is_visible():
+            await loc("#app-prompt-action").click()
+        await expect(loc(".tab")).to_have_count(0)
+
+    async def prompt():
+        await expect(loc("#ssh-question")).to_be_visible()
+        await expect(loc("#ssh-accept")).to_have_text("信任并连接")
+        await expect(loc("#ssh-decline")).to_be_focused()
+        await expect(loc("#ssh-fingerprint")).to_have_text(pin)
+        await expect(loc("#ssh-destination")).to_have_text(f"tester@127.0.0.1:{port}")
+        assert "only-for-this-test" not in await loc("#ssh-question").inner_text()
+
+    async with page.expect_response("**/api/password") as first:
+        await direct()
+    first_id = (await (await first.value).json())["id"]
+    await prompt()
+    # An old or foreign question must not grant trust.
+    response = await page.evaluate(
+        """async sid=>(await fetch("/api/session/"+sid+"/answer",{
+        method:"POST",headers:{"X-Lite-Token":sessionStorage.getItem("litessh-token"),"Content-Type":"application/json"},
+        body:JSON.stringify({id:"stale",accept:true})})).status""",
+        first_id,
+    )
+    assert response == 400
+    if folder := os.environ.get("LITESSH_TEST_SCREENSHOTS"):
+        await page.screenshot(path=str(Path(folder) / "trust.png"))
+    await loc("#ssh-copy").click()
+    assert await page.evaluate("navigator.clipboard.readText()") == pin
+    await loc("#ssh-decline").click()
+    await expect(loc(".tab-open")).to_contain_text("已断开")
+    assert not known_hosts.read_bytes() and not logins
+    await dismiss()
+    await direct()
+    await prompt()
+    assert not known_hosts.read_bytes() and not logins
+    await loc("#ssh-accept").click()
+    await expect(loc("#quick")).to_be_enabled(timeout=10000)
+    await expect(loc(".tab")).to_have_count(1)
+    assert hostkey.export_public_key().split()[1] in known_hosts.read_bytes()
+    assert logins
+    await expect(loc("#file-list")).to_contain_text("sample.txt", timeout=10000)
+    await expect(loc("#stats-list")).to_contain_text("CPU")
+    await dismiss()
+    await direct()
+    await expect(loc("#quick")).to_be_enabled(timeout=10000)
+    await expect(loc("#ssh-question")).to_be_hidden()
+    await expect(loc("#file-list")).to_contain_text("sample.txt", timeout=10000)
+    await expect(loc("#stats-list")).to_contain_text("CPU")
+    await dismiss()
+    attempts = len(logins)
+    wrong = asyncssh.generate_private_key("ssh-ed25519")
+    original = f"[127.0.0.1]:{port} ".encode() + wrong.export_public_key()
+    known_hosts.write_bytes(original)
+    await direct()
+    await expect(loc(".tab-open")).to_contain_text("已断开")
+    await expect(loc("#ssh-question")).to_be_hidden()
+    await expect(loc(".current .xterm-rows")).to_contain_text("主机指纹已变化")
+    assert known_hosts.read_bytes() == original and attempts == len(logins)
+    await dismiss()
+    known_hosts.write_bytes(b"")
+    await loc(".profile-main").first.click()
+    await prompt()
+    await loc("#ssh-accept").click()
+    await expect(loc("#quick")).to_be_enabled(timeout=10000)
+    assert hostkey.export_public_key().split()[1] in known_hosts.read_bytes()
+    await dismiss()
+    await asyncio.to_thread(
+        clientkey.write_private_key, identity, passphrase="test phrase"
+    )
+    await loc(".profile-main").first.click()
+    await expect(loc("#ssh-input-row")).to_be_visible(timeout=10000)
+    await expect(loc("#ssh-message")).to_contain_text("passphrase")
+    await loc("#ssh-answer").fill("test phrase")
+    await page.keyboard.press("Enter")
+    await expect(loc("#quick")).to_be_enabled(timeout=10000)
+    await expect(loc("#ssh-answer")).to_have_value("")
+    await expect(loc(".current .xterm-rows")).not_to_contain_text("test phrase")
+    await dismiss()
+    clientkey.write_private_key(identity)
+    print(
+        "PASS: host fingerprint, cancel, trust and sign in, pinned reconnect, changed key blocked, key login"
+    )
+
+
+async def check_copy(page):
+    loc = page.locator
+    viewport = loc(".current .viewport")
+    await viewport.click(button="right")
+    await loc('#terminal-menu [data-action="all"]').click()
+    all_output = await page.evaluate("navigator.clipboard.readText()")
+    assert "LOCAL-415" in all_output
+    await viewport.click()
+    await expect(loc("#term-copy")).to_be_disabled()
+    async with page.expect_request("**/api/session/*/in") as interrupt:
+        await page.keyboard.press("Control+c")
+    assert (await interrupt.value).post_data_buffer == b"\x03"
+    await viewport.click(button="right")
+    await loc('#terminal-menu [data-action="select"]').click()
+    for keys in ("Control+c", "Control+Shift+c", "Control+Insert"):
+        await page.evaluate("navigator.clipboard.writeText('empty')")
+        await page.keyboard.press(keys)
+        await page.wait_for_function(
+            "async()=> (await navigator.clipboard.readText()).includes('LOCAL-415')"
+        )
+    await page.evaluate("navigator.clipboard.writeText('empty')")
+    await viewport.click(button="right")
+    await loc('#terminal-menu [data-action="copy"]').click()
+    assert "LOCAL-415" in await page.evaluate("navigator.clipboard.readText()")
+    await viewport.click()
+    print(
+        "PASS: terminal select all, copy all, keyboard, context copy and Ctrl+C interrupt"
+    )
+
+
 async def scenario(page, remote, errors):
     def loc(s):
         return page.locator(s)
@@ -43,6 +176,7 @@ async def scenario(page, remote, errors):
     await loc("#command-line").fill("printf 'LOCAL-%s\\n' 415")
     await loc("#command-send").click()
     await expect(loc(".current .xterm-rows")).to_contain_text("LOCAL-415")
+    await check_copy(page)
     await page.keyboard.press("Control+Shift+f")
     await loc("#find-query").fill("LOCAL-415")
     await expect(loc("#find-count")).to_contain_text("1 / 1")
@@ -75,6 +209,19 @@ async def scenario(page, remote, errors):
     await expect(loc(".term").first.locator(".xterm-rows")).not_to_contain_text(
         "received: test"
     )
+    # Drag across just one SSH output line in a split workspace.
+    row = loc(".current .xterm-rows > div").filter(has_text="received: test").first
+    rect = await row.bounding_box()
+    y = rect["y"] + rect["height"] / 2
+    await page.mouse.move(rect["x"] + 1, y)
+    await page.mouse.down()
+    await page.mouse.move(rect["x"] + 150, y, steps=8)
+    await page.mouse.up()
+    await expect(loc("#term-copy")).to_be_enabled()
+    await page.keyboard.press("Control+c")
+    assert (
+        await page.evaluate("navigator.clipboard.readText()")
+    ).strip() == "received: test"
     await loc("#history-open").click()
     await loc("#history-list").get_by_text("填入").click()
     await expect(loc("#command-line")).to_have_value("test")
@@ -214,7 +361,16 @@ async def run(root):
     (remote / "sample.txt").write_bytes(b"sample")
     (remote / "readme.md").write_bytes(b"guide")
 
+    logins = []
+
     class Server(asyncssh.SSHServer):
+        def password_auth_supported(self):
+            return True
+
+        def validate_password(self, username, password):
+            logins.append(username)
+            return username == "tester" and password == "only-for-this-test"
+
         def public_key_auth_supported(self):
             return True
 
@@ -247,12 +403,11 @@ async def run(root):
         sftp_factory=lambda ch: asyncssh.SFTPServer(ch, chroot=str(remote)),
     ) as ssh:
         port = ssh.get_port()
-        (root / "known_hosts").write_bytes(
-            f"[127.0.0.1]:{port} ".encode() + hostkey.export_public_key()
-        )
+        known_hosts = root / "known_hosts"
+        known_hosts.write_bytes(b"")
         cfg = root / "ssh_config"
         cfg.write_text(
-            f"UserKnownHostsFile {root}/known_hosts\nStrictHostKeyChecking yes\nIdentitiesOnly yes\n"
+            f"UserKnownHostsFile {root}/known_hosts\nStrictHostKeyChecking ask\nIdentitiesOnly yes\n"
         )
         env = dict(
             os.environ,
@@ -291,13 +446,31 @@ async def run(root):
                 )
                 page = await browser.new_page(viewport={"width": 1240, "height": 820})
                 errors = []
+                pending = set()
+                page.on("request", lambda req: pending.add(req))
+                page.on("requestfinished", lambda req: pending.discard(req))
+                page.on("requestfailed", lambda req: pending.discard(req))
                 page.on("pageerror", lambda exc: errors.append(str(exc)))
                 page.set_default_timeout(5000)
+                await page.context.grant_permissions(
+                    ["clipboard-read", "clipboard-write"]
+                )
                 await page.goto(url)
                 try:
+                    await check_trust(
+                        page, known_hosts, hostkey, port, logins, identity, clientkey
+                    )
                     await scenario(page, remote, errors)
                 except Exception:
                     print("Page errors:", errors)
+                    print(
+                        "Pending resources",
+                        [
+                            r.url.split("/")[-1].split("#")[0]
+                            for r in pending
+                            if r.resource_type in {"script", "stylesheet"}
+                        ],
+                    )
                     print((await page.locator("body").inner_text())[:900])
                     if folder := os.environ.get("LITESSH_TEST_SCREENSHOTS"):
                         await page.screenshot(path=str(Path(folder) / "failure.png"))

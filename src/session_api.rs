@@ -85,6 +85,7 @@ fn local_command(name: &str) -> Res<CommandBuilder> {
     }
     cmd.env("TERM", "xterm-256color");
     for var in [
+        "LITESSH_PROMPT_ID",
         "LITESSH_ASKPASS_ID",
         "LITESSH_ASKPASS_HOST",
         "LITESSH_ASKPASS_PROMPT_VALUE",
@@ -98,7 +99,7 @@ pub(super) fn open_local(app: &App, req: &mut Request) -> Res<Http> {
     let a: LocalOpen = data(req)?;
     let cmd = local_command(&a.shell)?;
     register(app, "utf-8".into(), || {
-        pty_command(cmd, dims(a.rows, a.cols), None, "utf-8".into(), None)
+        pty_command(cmd, dims(a.rows, a.cols), None, "utf-8".into(), None, None)
     })
 }
 
@@ -121,12 +122,12 @@ pub(super) fn open_ssh(app: &App, req: &mut Request) -> Res<Http> {
     let profile = load(&n)?;
     register(app, prefs.encoding.clone(), || {
         let s = new_session(
+            app,
             &profile,
             dims(a.rows, a.cols),
             forward,
             normal.then_some(n),
             None,
-            false,
             prefs,
         )?;
         if normal {
@@ -150,6 +151,20 @@ pub(super) fn dispatch(app: &App, req: &mut Request, rest: &str, is_post: bool) 
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0),
             ))
+        }
+        (false, "question") | (true, "answer") => {
+            let bridge = sess
+                .prompt
+                .as_ref()
+                .ok_or_else(|| err("本地终端不提供 SSH 验证"))?;
+            if sess.out.lock().unwrap().closed {
+                return Err(err("连接已关闭"));
+            }
+            if is_post {
+                bridge.answer(req)?;
+                return Ok(ok());
+            }
+            return Ok(bridge.question());
         }
         (true, "in") => {
             let b = body(req, 65536)?;

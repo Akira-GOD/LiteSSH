@@ -1,5 +1,12 @@
 # LiteSSH Desktop 验证记录
 
+## 2.6.1 主机验证与终端复制
+
+- Rust 两个目标各通过 22 项测试。新增 OpenSSH 主机确认提示解析测试，拒绝不完整或无法识别的指纹。
+- 通过回环 SSH 服务验证首次连接显示的 SHA256 与服务端公钥一致。检查过期请求无法确认，取消不写入主机密钥且不发出密码。确认后在单个标签完成认证并使用 SFTP 与监控，再次连接不重复询问。替换测试主机密钥后，连接被拒绝，原记录保留且没有提交密码。
+- 测试密钥登录、加密私钥口令输入和终端选区复制。验证分屏下鼠标选取 SSH 输出、右键复制、全选、复制全部、Ctrl+C、Ctrl+Shift+C、Ctrl+Insert，以及没有选区时 Ctrl+C 仍发出中断字符。
+- 测试环境为 Linux 的 OpenSSH 和 Chromium。Windows x64 采用交叉编译，尚未在原生 WebView2、Windows OpenSSH 和系统剪贴板上实测。
+
 ## 2.6.0 多终端工作区
 
 在 Linux 上使用 Rust 1.92、Node.js 24 和 Chromium 运行。Rust 的两个可执行目标各通过 21 项测试，其中包含同一套共享模块测试。前端通过 6 项单元测试和一套端到端场景。
@@ -19,7 +26,7 @@ cargo build --locked --bins
 ```sh
 python3 -m venv /tmp/litessh-test
 . /tmp/litessh-test/bin/activate
-python -m pip install asyncssh playwright
+python -m pip install asyncssh playwright bcrypt
 python -m playwright install chromium
 python tests/desktop_smoke.py
 ```

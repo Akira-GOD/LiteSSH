@@ -13,6 +13,8 @@ pub(super) fn reconcile_password(name: &str, p: &Profile) -> Res<()> {
 mod session_api;
 #[path = "sftp.rs"]
 mod sftp;
+#[path = "ssh_prompt.rs"]
+mod ssh_prompt;
 #[path = "gui_tools.rs"]
 mod support;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -54,6 +56,7 @@ struct Session {
     saved: Option<String>,
     encoding: String,
     auth: Arc<Mutex<AuthInfo>>,
+    prompt: Option<ssh_prompt::Bridge>,
     panels: Arc<Mutex<Option<PanelTarget>>>,
     panel_active: Arc<AtomicBool>,
 }
@@ -76,6 +79,7 @@ impl Session {
 #[derive(Default)]
 struct AuthInfo {
     connected: bool,
+    pending_log: bool,
     problem: &'static str,
 }
 fn auth_details(log: &str, state: &mut AuthInfo) {
@@ -92,9 +96,14 @@ fn auth_details(log: &str, state: &mut AuthInfo) {
         state.connected = true;
     }
     for (pattern, code) in [
+        ("REMOTE HOST IDENTIFICATION HAS CHANGED", "changed"),
+        ("REVOKED HOST KEY", "changed"),
+        (
+            "Failed to add the host to the list of known hosts",
+            "unsaved",
+        ),
         ("Permission denied", "auth"),
         ("Host key verification failed", "hostkey"),
-        ("REMOTE HOST IDENTIFICATION HAS CHANGED", "hostkey"),
         ("Connection refused", "refused"),
         ("Connection timed out", "timeout"),
         ("Could not resolve hostname", "dns"),
@@ -185,8 +194,8 @@ fn dims(rows: u16, cols: u16) -> PtySize {
 }
 
 fn password_options(p: &Profile, timeout: u16) -> Res<Vec<String>> {
-    // Password auth always uses a known host, a fixed route, and no alternate
-    // authentication. A known application proxy is allowed, SSH jumps are not.
+    // Authentication stays on the configured route. Only the foreground PTY
+    // can ask to enroll a new key. Background connections require a known key.
     let proxy = p
         .proxy
         .as_ref()
@@ -194,7 +203,6 @@ fn password_options(p: &Profile, timeout: u16) -> Res<Vec<String>> {
             proxy.ssh_option(&p.host, p.port)
         })?;
     Ok([
-        "StrictHostKeyChecking=yes".to_owned(),
         "BatchMode=no".into(),
         "PasswordAuthentication=yes".into(),
         "PreferredAuthentications=password".into(),
@@ -216,12 +224,12 @@ fn password_options(p: &Profile, timeout: u16) -> Res<Vec<String>> {
     .collect())
 }
 fn new_session(
+    app: &App,
     p: &Profile,
     size: PtySize,
     forward: Option<(String, String)>,
     saved: Option<String>,
-    ask: Option<&AskVars>,
-    verify_only: bool,
+    password: Option<Arc<Secret>>,
     prefs: SessionPrefs,
 ) -> Res<Arc<Session>> {
     let b = Backend::find()?;
@@ -240,7 +248,7 @@ fn new_session(
         .filter(|(flag, _)| flag == "-R")
         .and_then(|(_, spec)| spec.split(':').nth(1))
         .and_then(|port| port.parse::<u16>().ok());
-    let tracked = (forward.is_none() && !verify_only) || tcp_forward.is_some();
+    let tracked = forward.is_none() || tcp_forward.is_some();
     let probe = if tracked {
         // Remote forwarding is not ready until the server accepts its listener.
         // A local callback is sufficient for normal sessions and local/SOCKS
@@ -288,25 +296,9 @@ fn new_session(
     } else {
         None
     };
-    if let Some(ask) = ask {
-        let exe = env::current_exe()?;
-        cmd.env("SSH_ASKPASS", exe);
-        cmd.env("SSH_ASKPASS_REQUIRE", "force");
-        cmd.env("DISPLAY", "litessh");
-        cmd.env("LITESSH_ASKPASS_ID", &ask.token);
-        cmd.env("LITESSH_ASKPASS_HOST", &ask.host);
-        cmd.env(
-            "LITESSH_ASKPASS_PROMPT_VALUE",
-            format!("{}@{}'s password:", p.user, p.host),
-        );
+    if password.is_some() {
         args.splice(0..0, password_options(p, prefs.timeout)?);
-    } else {
-        cmd.env("SSH_ASKPASS_REQUIRE", "never");
-        cmd.env_remove("LITESSH_ASKPASS_ID");
-        cmd.env_remove("LITESSH_ASKPASS_HOST");
-        cmd.env_remove("LITESSH_ASKPASS_PROMPT_VALUE");
-    }
-    if prefs.auth == "key" && ask.is_none() && !verify_only {
+    } else if prefs.auth == "key" {
         args.splice(
             0..0,
             [
@@ -319,27 +311,17 @@ fn new_session(
             ],
         );
     }
-    if verify_only {
-        let strict = [
-            "StrictHostKeyChecking=ask".to_owned(),
-            "BatchMode=no".into(),
-            "PreferredAuthentications=none".into(),
-            "NumberOfPasswordPrompts=0".into(),
-            "PubkeyAuthentication=no".into(),
-            p.proxy
-                .as_ref()
-                .map_or(Ok("ProxyCommand=none".into()), |proxy| {
-                    proxy.ssh_option(&p.host, p.port)
-                })?,
-            "ProxyJump=none".into(),
-            "ControlMaster=no".into(),
-            "ControlPath=none".into(),
-            "CanonicalizeHostname=no".into(),
-            format!("HostName={}", p.host),
-            format!("ConnectTimeout={}", prefs.timeout),
-        ];
-        args.splice(0..0, strict.into_iter().flat_map(|v| ["-o".to_owned(), v]));
-    }
+    let bridge = ssh_prompt::Bridge::attach(&mut cmd, app, p, password)?;
+    // OpenSSH owns host matching, the handshake, and known_hosts persistence.
+    args.splice(
+        0..0,
+        [
+            "-o".into(),
+            "StrictHostKeyChecking=ask".into(),
+            "-o".into(),
+            "FingerprintHash=sha256".into(),
+        ],
+    );
     if forward
         .as_ref()
         .is_some_and(|(kind, _)| kind == "key-debug")
@@ -379,7 +361,7 @@ fn new_session(
     cmd.args(args);
     cmd.env("TERM", "xterm-256color");
     let log = probe.as_ref().and_then(|p| p.log.clone());
-    let result = pty_command(cmd, size, saved, prefs.encoding, probe);
+    let result = pty_command(cmd, size, saved, prefs.encoding, probe, Some(bridge));
     if result.is_err() {
         if let Some(log) = log {
             let _ = fs::remove_file(log);
@@ -492,6 +474,7 @@ fn pty_command(
     saved: Option<String>,
     encoding: String,
     probe: Option<AuthProbe>,
+    prompt: Option<ssh_prompt::Bridge>,
 ) -> Res<Arc<Session>> {
     let pair = native_pty_system().openpty(size)?;
     let child = pair.slave.spawn_command(cmd)?;
@@ -517,10 +500,14 @@ fn pty_command(
     }) = probe
     {
         marker = MarkerFilter::new(marker_bytes);
+        auth.lock().unwrap().pending_log = true;
         let a = auth.clone();
         let o = out.clone();
         thread::spawn(move || {
             loop {
+                // An early rejection may close the PTY before the first log
+                // sample. Always collect that final reason before closing the tab.
+                let closed = o.lock().unwrap().closed;
                 if !a.lock().unwrap().connected {
                     if let Ok(f) = fs::File::open(&log) {
                         let mut buf = Vec::new();
@@ -538,7 +525,8 @@ fn pty_command(
                         }
                     }
                 }
-                if o.lock().unwrap().closed {
+                if closed {
+                    a.lock().unwrap().pending_log = false;
                     break;
                 }
                 thread::sleep(Duration::from_millis(125));
@@ -574,7 +562,9 @@ fn pty_command(
             if ready {
                 let mut status = state.lock().unwrap();
                 status.connected = true;
-                status.problem = "";
+                if status.problem != "unsaved" {
+                    status.problem = "";
+                }
             }
             push(&visible);
         }
@@ -591,6 +581,7 @@ fn pty_command(
         saved,
         encoding,
         auth,
+        prompt,
         panels,
         panel_active,
     }))
@@ -618,13 +609,20 @@ fn term_output(s: &Session, cursor: u64) -> Http {
     let next = start + off as u64 + bytes.len() as u64;
     let mut r = Http::bytes("application/octet-stream", bytes);
     r.extra.push(("X-Lite-Next", next.to_string()));
+    if !x.closed {
+        if let Some(id) = s.prompt.as_ref().and_then(ssh_prompt::Bridge::pending_id) {
+            r.extra.push(("X-Lite-Question", id));
+        }
+    }
     let auth = s.auth.lock().unwrap();
     r.extra
         .push(("X-Lite-Authenticated", auth.connected.to_string()));
     r.extra.push(("X-Lite-Problem", auth.problem.into()));
 
-    r.extra
-        .push(("X-Lite-Closed", (x.closed && next == x.end).to_string()));
+    r.extra.push((
+        "X-Lite-Closed",
+        (x.closed && !auth.pending_log && next == x.end).to_string(),
+    ));
     r
 }
 
@@ -720,19 +718,21 @@ fn password_session(
     }
     let id = random_id()?;
     let secret = Arc::new(secret);
-    let ask = create_ask(app, secret.clone(), None)?;
+    validate_password(&secret)?;
     let prefs = saved
         .as_deref()
         .map(|n| session_prefs(app, n))
         .unwrap_or_default();
     let encoding = prefs.encoding.clone();
-    let s = match new_session(&p, size, None, saved.clone(), Some(&ask), false, prefs) {
-        Ok(s) => s,
-        Err(e) => {
-            app.secrets.lock().unwrap().remove(&ask.token);
-            return Err(e);
-        }
-    };
+    let s = new_session(
+        app,
+        &p,
+        size,
+        None,
+        saved.clone(),
+        Some(secret.clone()),
+        prefs,
+    )?;
     s.enable_panels(p.clone(), Some(secret));
     sessions.insert(id.clone(), s);
     Ok(Http::json(
@@ -980,33 +980,6 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             };
             return password_session(app, p, Some(name), dims(a.rows, a.cols), secret);
         }
-        (true, "/api/verify-host") => {
-            let bytes = Zeroizing::new(body(req, 8192)?);
-            let a = serde_json::from_slice::<PasswordOpen>(&bytes)?;
-            drop(bytes);
-            let secret = Secret(a.password);
-            if !secret.0.is_empty() {
-                return Err(err("核对主机指纹时请不要发送密码"));
-            }
-            let (user, host) = destination(&format!("{}@{}", a.user, a.host))?;
-            let (p, _) = password_profile(&a.name, user, host, a.port)?;
-            let mut sessions = app.sessions.lock().unwrap();
-            if sessions.len() >= MAX_SESSIONS {
-                return Err(err("最多同时打开 16 个会话"));
-            }
-            let id = random_id()?;
-            let s = new_session(
-                &p,
-                dims(a.rows, a.cols),
-                None,
-                None,
-                None,
-                true,
-                SessionPrefs::default(),
-            )?;
-            sessions.insert(id.clone(), s);
-            return Ok(Http::json(json!({"id":id,"label":p.host})));
-        }
         (true, "/api/password") => {
             let bytes = Zeroizing::new(body(req, 8192)?);
             let a = serde_json::from_slice::<PasswordOpen>(&bytes)?;
@@ -1043,6 +1016,10 @@ fn handle(app: &App, mut req: Request) {
             .is_some_and(|v| v != format!("http://{}", app.host))
     {
         Http::error(403, "仅供本机应用窗口访问").send(req);
+        return;
+    }
+    if url == "/_prompt" {
+        ssh_prompt::receive(app, req);
         return;
     }
     if url == "/_ask" {
@@ -1090,6 +1067,10 @@ fn handle(app: &App, mut req: Request) {
         "/remote-files.js" => Some((
             "text/javascript; charset=utf-8",
             include_bytes!("ui/remote-files.js"),
+        )),
+        "/terminal-actions.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("ui/terminal-actions.js"),
         )),
         "/workspace.js" => Some((
             "text/javascript; charset=utf-8",

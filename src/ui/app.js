@@ -1,3 +1,4 @@
+import {createTerminalCopy,createSshPrompt,writeClipboard} from "./terminal-actions.js";
 import {snapshot,resolveSnapshot,drawIcons,createPanes,createPalette,createSearch,createPasteGuard} from "./workspace.js";
 import {createRemoteFiles} from "./remote-files.js";
 const $ = s => document.querySelector(s);
@@ -133,6 +134,8 @@ const { renderFiles, listFiles, transfers, canGoUp, hideFileMenu, fileMenuShortc
   });
 drawIcons();
 let shells = [];
+const terminalCopy=createTerminalCopy({copyText,current:()=>active,note});
+const sshPrompt=createSshPrompt({api,note,copyText});
 const palette = createPalette();
 const finder = createSearch();
 const safePaste = createPasteGuard(() => active, note);
@@ -576,7 +579,7 @@ function profileAuthentication() {
   $("#profile-password-state").textContent=usesJump
     ?"走 SSH 跳板时请在终端输入密码，或改用密钥。"
     :saved?"已加密保存，留空保留；改主机或代理后需重填。"
-    :passwordVault?"点保存后自动加密保存。首次连接请先核对主机指纹。":"此平台不保存密码；点「保存并连接」仅使用一次。";
+    :passwordVault?"点保存后自动加密保存。首次连接时会弹出指纹确认窗口。":"此平台不保存密码；点「保存并连接」仅使用一次。";
 }
 function profileAdvancedSummary(){
   const f=profileForm.elements;
@@ -734,7 +737,7 @@ function refreshWorkspace(){
   $("#workspace-restore").hidden=!ui.workspace;
   if(ui.workspace)$("#workspace-restore").textContent="恢复工作区  ·  "+ui.workspace.tabs.length+" 个标签";
   $(".work").classList.toggle("idle",!active);
-  els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="verify"?"核对指纹 · "+active.name:active.kind==="key-debug"?"密钥诊断 · "+active.name:active.tunnel?active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
+  els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="key-debug"?"密钥诊断 · "+active.name:active.tunnel?active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
     node("span",active?.tunnel?active.tunnel.description:p?.host?p.user+"@"+p.host+":"+p.port:(active?.kind==="keygen"?"本机 OpenSSH":"选择一台服务器开始")));
   if(active?.local)els.scope.replaceChildren(node("b",active.name),node("span","本机"));
   $("#term-search").disabled=!active;
@@ -743,12 +746,12 @@ function refreshWorkspace(){
   $("#quick").disabled=!hasShell(active);
   $("#quick").title=hasShell(active)?"单击即发送至当前终端":active&&!active.kind&&!active.closed?"正在等待 SSH 认证，认证成功后自动启用":"请先连接 SSH 终端";
   $("#term-clear").disabled=!active;
-  $("#term-copy").disabled=!active?.term.hasSelection();
+  terminalCopy.sync();
   $("#term-disconnect").disabled=!active||active.closed;
   $("#status-meta").textContent=active?.local?(active.closed?"本地终端已结束":"本地终端"):active?.tunnel ? tunnelState(active) : active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?(active.failed?"连接失败":"已断开"):"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "未连接";
   $("#history-open").disabled=!active||!!active.kind;
   $("#forward").disabled=profiles.length===0;
-  $("#key-debug").disabled=!active?.saved || active.kind==="keygen" || active.kind==="verify";
+  $("#key-debug").disabled=!active?.saved || active.kind==="keygen";
   for(const id of ["path","refresh","upload","mkdir","file-filter"])$("#"+id).disabled=!hasFileTools(active);
   $("#up").disabled=!canGoUp(active);
   $("#command-save").disabled=!hasShell(active);
@@ -757,6 +760,7 @@ function refreshWorkspace(){
   $("#command-line").placeholder=active?.local?"输入本地命令，仅发送到当前终端":"确认已进入远端 Shell 后输入命令";
 }
 function select(s,focus=true){
+  terminalCopy.hide();
   hideFileMenu();
   if(s!==active)finder.hide();
   $("#file-filter").value=s?.filter||"";
@@ -818,10 +822,9 @@ async function openTab(p,forward={},custom=null){
     safePaste(s,e.clipboardData?.getData("text/plain")||"");
   },true);
   term.onData(text=>queueInput(s,text));
-  term.onSelectionChange(()=>{if(s===active)$("#term-copy").disabled=!term.hasSelection();});
+  terminalCopy.bind(s);
   term.attachCustomKeyEventHandler(e=>{
     if(e.type!=="keydown")return true;
-    if(e.ctrlKey&&e.shiftKey&&e.code==="KeyC"){const x=term.getSelection();if(x)navigator.clipboard.writeText(x).catch(()=>note("剪贴板不可用，请用右键复制。",true));return false;}
     if(e.ctrlKey&&e.shiftKey&&e.code==="KeyV"){e.preventDefault();navigator.clipboard.readText().then(t=>safePaste(s,t)).catch(()=>note("请用系统粘贴快捷键。",true));return false;}
     return true;
   });
@@ -832,10 +835,9 @@ async function openTab(p,forward={},custom=null){
     addLog(s,s.local?"本地终端已启动":s.kind?"任务已启动":"SSH 连接开始");
     refreshWorkspace();
     if(s.destroyed){await api("/api/session/"+s.id+"/close",{data:{}});return;}
-    if(s===active)note(s.local?"已打开本地终端 "+s.name:s.kind==="keygen"?"请在本地终端为新密钥设置口令。":s.kind==="verify"?"请对照可信的服务器指纹后再确认。":s.kind==="key-debug"?"日志会显示客户端尝试的密钥。分享报错时请遮住主机、用户和文件路径。":s.tunnel?"正在建立隧道。若提示密码或服务器指纹，请在终端处理。":s.kind?"转发进程已启动。":"SSH 进程已启动；认证状态以终端输出为准。");
-    if(!s.kind)term.writeln(custom?"LiteSSH · 密码仅用于这次验证；未受信任的主机请先核对指纹。":"LiteSSH · 正在发起 SSH 连接");
+    if(s===active)note(s.local?"已打开本地终端 "+s.name:s.kind==="keygen"?"请在本地终端为新密钥设置口令。":s.kind==="key-debug"?"日志会显示客户端尝试的密钥。分享报错时请遮住主机、用户和文件路径。":s.tunnel?"正在建立隧道…":s.kind?"转发进程已启动。":"SSH 进程已启动；认证状态以终端输出为准。");
+    if(!s.kind)term.writeln("LiteSSH · 正在发起 SSH 连接");
     else if(s.kind==="keygen")term.writeln("LiteSSH · 本地 ssh-keygen（不是远端服务器）。");
-    else if(s.kind==="verify")term.writeln("请通过可信来源核对指纹，匹配再输入 yes。只检查指纹，不会进行密码登录；之后出现 Permission denied 是正常的。");
     else if(s.kind==="key-debug")term.writeln("LiteSSH · 仅测试公钥认证，不尝试账号密码。");
     else if(s.tunnel){
       term.writeln("LiteSSH · "+s.tunnel.description);
@@ -851,6 +853,7 @@ async function poll(s){
     s.cursor=Number(r.headers.get("X-Lite-Next"))||s.cursor;
     const bytes=new Uint8Array(await r.arrayBuffer());
     if(s.destroyed)return;
+    sshPrompt(s,r.headers.get("X-Lite-Question"));
     if(bytes.length)s.term.write(s.decoder?s.decoder.decode(bytes,{stream:true}):bytes);
     if(!s.auth&&r.headers.get("X-Lite-Authenticated")==="true"){
       s.auth=true;s.failed=false;addLog(s,s.tunnel?"隧道监听已就绪":"SSH 认证成功");
@@ -862,16 +865,16 @@ async function poll(s){
       if(r.headers.get("X-Lite-Closed")!=="true")syncServerPanels(s);
     }
     const problem=r.headers.get("X-Lite-Problem");
-    if(problem && problem!==s.problem){
-      s.problem=problem;s.failed=true;
-      const desc={auth:"SSH 认证失败",hostkey:"主机指纹验证失败",refused:"连接被拒绝",timeout:"连接超时",dns:"无法解析主机",agent:"尝试了过多的身份", "key-permission":"本机私钥权限不符合要求","forward-bind":"无法绑定监听端口，可能已被占用","forward-remote":"服务器没有接受远程转发"}[problem]||"连接失败";
+    if(problem && problem!==s.problem && !s.declined){
+      s.problem=problem;s.failed=problem!=="unsaved";
+      const desc={auth:"SSH 认证失败",hostkey:"主机指纹验证失败",changed:"主机指纹已变化或密钥已撤销。已停止连接，请联系管理员核实。",unsaved:"主机密钥未能写入 known_hosts，请检查文件权限。",refused:"连接被拒绝",timeout:"连接超时",dns:"无法解析主机",agent:"尝试了过多的身份", "key-permission":"本机私钥权限不符合要求","forward-bind":"无法绑定监听端口，可能已被占用","forward-remote":"服务器没有接受远程转发"}[problem]||"连接失败";
       addLog(s,desc,true);
-      if(s.tunnel){s.term.writeln("\r\n["+desc+"]");note(desc,true);}
+      if(s.tunnel||["changed","unsaved","hostkey"].includes(problem)){s.term.writeln("\r\n["+desc+"]");note(desc,true);}
       else note(desc+"；可用「密钥诊断」查看详细输出",true);
       refreshWorkspace();
     }
     if(r.headers.get("X-Lite-Closed")==="true"){
-      s.closed=true;transfers.detach(s);
+      s.closed=true;sshPrompt(s,null);transfers.detach(s);
       if(s.local){
         addLog(s,"本地终端已结束");s.term.writeln("\r\n[本地终端已结束]");
       }else if(s.tunnel){
@@ -890,7 +893,7 @@ async function poll(s){
     }
     setTimeout(()=>poll(s),s.element.hidden?260:48);
   }catch(e){
-    if(!s.destroyed&&!closing){s.closed=true;s.failed=true;transfers.detach(s);addLog(s,"终端通道断开",true);s.term.writeln("\r\n["+e.message+"]");refreshWorkspace();if(s===active){renderFiles(null);renderStats(null);note(e.message,true);}}
+    if(!s.destroyed&&!closing){s.closed=true;s.failed=true;sshPrompt(s,null);transfers.detach(s);addLog(s,"终端通道断开",true);s.term.writeln("\r\n["+e.message+"]");refreshWorkspace();if(s===active){renderFiles(null);renderStats(null);note(e.message,true);}}
   }
 }
 async function requestClose(s){
@@ -898,7 +901,7 @@ async function requestClose(s){
   close(s);
 }
 function close(s){
-  hideTabMenu();
+  hideTabMenu();terminalCopy.hide();sshPrompt(s,null);
   const ix=tabs.indexOf(s);
   if(ix<0)return;
   tabs.splice(ix,1);s.destroyed=true;if(!s.closed)addLog(s,"已手动断开");
@@ -1085,15 +1088,6 @@ passForm.addEventListener("submit",e=>{
     });
   }
 });
-$("#verify-host").onclick=()=>{
-  for(const k of ["host","user","port"])if(!passForm.elements[k].reportValidity())return;
-  const user=passForm.elements.user.value.trim(), host=passForm.elements.host.value.trim(), port=+passForm.elements.port.value;
-  const name=$("#password-profile").value;
-  const p={name:name||host,user,host,port};lastDirect=p;passDialog.close();
-  openTab(p,{},{
-    kind:"verify", request:(rows,cols)=>api("/api/verify-host",{data:{name,user,host,port,password:"",rows,cols}})
-  });
-};
 const keyDialog=$("#keys-dialog"),keyError=$("#key-error");
 async function refreshKeys(){
   const list=$("#keys-list");list.replaceChildren();
@@ -1267,11 +1261,7 @@ document.addEventListener("keydown",e=>{
   }
 });
 window.addEventListener("resize",hideMenu);
-async function copyText(s){
-  if(!s)return;
-  try{await navigator.clipboard.writeText(s);note("已复制");}
-  catch{note("剪贴板权限不可用，请用 Ctrl+Shift+C。",true);}
-}
+function copyText(s){return writeClipboard(s,note);}
 async function changePrefs(names,changes){
   await api("/api/prefs/sessions",{data:{names,...changes}});
   const d=await api("/api/prefs");meta=d.sessions;showProfiles();
@@ -1308,7 +1298,6 @@ $("#batch-connect").onclick=()=>{
 $("#batch-group").onclick=()=>moveGroup([...selected]).catch(e=>note(e.message,true));
 $("#batch-star").onclick=()=>changePrefs([...selected],{favorite:true}).catch(e=>note(e.message,true));
 $("#batch-close").onclick=()=>disconnectNames([...selected]);
-$("#term-copy").onclick=()=>copyText(active?.term.getSelection());
 $("#term-clear").onclick=()=>{if(active){active.term.clear();active.term.write("\x1b[2J\x1b[H");active.term.focus();note("已清屏，未修改命令历史。");}};
 $("#term-disconnect").onclick=()=>{if(active)requestClose(active);};
 function saveUi(next){

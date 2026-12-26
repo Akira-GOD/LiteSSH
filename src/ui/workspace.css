@@ -834,3 +834,90 @@ body.focus-mode #layout {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+#terminal-menu {
+  min-width: 186px;
+  z-index: 40;
+}
+#terminal-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 22px;
+}
+#terminal-menu kbd {
+  font:
+    11px Consolas,
+    monospace;
+  color: var(--muted);
+}
+.clipboard-helper {
+  position: fixed;
+  left: -5000px;
+  top: 0;
+  opacity: 0;
+}
+#ssh-question {
+  width: min(480px, 94vw);
+  padding: 22px;
+}
+#ssh-question .dialog-head {
+  margin-bottom: 6px;
+}
+#ssh-destination,
+#ssh-host,
+#ssh-message {
+  overflow-wrap: anywhere;
+}
+#ssh-destination {
+  font-size: 14px;
+  font-weight: 600;
+}
+#ssh-host-details {
+  margin-top: 16px;
+  padding: 12px 14px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+#ssh-host {
+  color: var(--muted);
+  font-size: 12px;
+}
+.fingerprint-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 8px 0;
+}
+#ssh-algorithm {
+  font:
+    600 12px Consolas,
+    monospace;
+  color: var(--cyan);
+}
+#ssh-copy {
+  font-size: 12px;
+  padding: 3px 8px;
+}
+#ssh-fingerprint {
+  display: block;
+  font:
+    13px/1.6 Consolas,
+    monospace;
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+#ssh-message {
+  color: var(--muted);
+  margin: 14px 0;
+  white-space: pre-wrap;
+  line-height: 1.7;
+  max-height: 26vh;
+  overflow: auto;
+}
+#ssh-answer {
+  margin-top: 5px;
+  display: block;
+  width: 100%;
+}
