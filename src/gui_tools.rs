@@ -19,27 +19,39 @@ pub struct AskVars {
     pub token: String,
 }
 
-// Only OpenSSH's password prompt can consume this capability. No password in args/env.
+// The GUI uses an isolated callback for each foreground SSH process. The
+// background password helper has no way to request a trust decision.
 pub fn askpass_mode() -> Option<i32> {
-    let token = env::var("LITESSH_ASKPASS_ID").ok()?;
+    let interactive = env::var("LITESSH_PROMPT_ID").ok();
+    let token = interactive
+        .clone()
+        .or_else(|| env::var("LITESSH_ASKPASS_ID").ok())?;
     let prompt = env::args().nth(1).unwrap_or_default();
     let expect = env::var("LITESSH_ASKPASS_PROMPT_VALUE").unwrap_or_default();
-    if expect.is_empty()
-        || !prompt.trim_end().eq_ignore_ascii_case(&expect)
-        || token.len() != 48
+    if token.len() != 48
         || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || prompt.is_empty()
+        || prompt.len() > 16384
+        || (interactive.is_none()
+            && (expect.is_empty() || !prompt.trim_end().eq_ignore_ascii_case(&expect)))
     {
         return Some(1);
     }
+    let (route, payload, timeout) = if interactive.is_some() {
+        ("/_prompt", prompt.as_bytes(), 125)
+    } else {
+        ("/_ask", &[][..], 5)
+    };
     let write = || -> Res<()> {
         let addr: SocketAddr = env::var("LITESSH_ASKPASS_HOST")?.parse()?;
         if !addr.ip().is_loopback() {
             return Err(err("askpass 只允许本机地址"));
         }
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        s.set_read_timeout(Some(Duration::from_secs(timeout)))?;
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
-        write!(s,"POST /_ask HTTP/1.1\r\nHost: {addr}\r\nX-Lite-Ask: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        write!(s,"POST {route} HTTP/1.1\r\nHost: {addr}\r\nX-Lite-Ask: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",payload.len())?;
+        s.write_all(payload)?;
         let mut r = Vec::new();
         (&mut s).take(16385).read_to_end(&mut r)?;
         let sep = r.windows(4).position(|w| w == b"\r\n\r\n");
@@ -108,22 +120,26 @@ pub fn ask_reply(app: &App, req: Request) {
     }) {
         // This one-use capability is consumed before responding. The session's
         // retained copy is never sent to its WebView and drops on disconnect.
-        let bytes = a.secret.0.as_bytes().to_vec();
-        // zeroize response-owned bytes after the socket write, including send-failure paths
-        let r = ScrubReader { bytes, offset: 0 };
-        let len = r.bytes.len();
-        let mut res = Response::new(
-            StatusCode(200),
-            vec![Header::from_bytes("Cache-Control", "no-store").unwrap()],
-            r,
-            Some(len),
-            None,
-        );
-        res.add_header(Header::from_bytes("Content-Type", "application/octet-stream").unwrap());
-        let _ = req.respond(res);
+        send_answer(req, &a.secret.0);
     } else {
         Http::error(403, "密码请求无效或已过期").send(req);
     }
+}
+
+pub(super) fn send_answer(req: Request, answer: &str) {
+    let bytes = answer.as_bytes().to_vec();
+    // zeroize response-owned bytes after the socket write, including send-failure paths
+    let r = ScrubReader { bytes, offset: 0 };
+    let len = r.bytes.len();
+    let mut res = Response::new(
+        StatusCode(200),
+        vec![Header::from_bytes("Cache-Control", "no-store").unwrap()],
+        r,
+        Some(len),
+        None,
+    );
+    res.add_header(Header::from_bytes("Content-Type", "application/octet-stream").unwrap());
+    let _ = req.respond(res);
 }
 
 struct ScrubReader {
@@ -359,7 +375,7 @@ pub fn keygen(app: &App, name: String, rows: u16, cols: u16) -> Res<Value> {
         },
         false,
     )?;
-    let s = match pty_command(cmd, dims(rows, cols), None, "utf-8".into(), None) {
+    let s = match pty_command(cmd, dims(rows, cols), None, "utf-8".into(), None, None) {
         Ok(s) => s,
         Err(e) => {
             let _ = forget_key(app, &name);
@@ -554,13 +570,76 @@ pub fn import_key(app: &App, input: PasteKey) -> Res<Value> {
     Ok(json!({"name":name,"path":path_text}))
 }
 
+// A workspace is a list of references, never a serialization of a live PTY,
+// command buffer, credential or connection target.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "name",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
+enum TabRef {
+    Ssh(String),
+    Local(String),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Workspace {
+    layout: String,
+    tabs: Vec<TabRef>,
+    #[serde(default = "equal_split")]
+    split: [u8; 2],
+    active: usize,
+    visible: Vec<usize>,
+}
+
+fn equal_split() -> [u8; 2] {
+    [50, 50]
+}
+
+fn capacity(layout: &str) -> usize {
+    match layout {
+        "single" => 1,
+        "rows" | "columns" => 2,
+        "grid" => 4,
+        _ => 0,
+    }
+}
+
+impl Workspace {
+    fn valid(&self) -> bool {
+        let n = self.tabs.len();
+        (1..=MAX_SESSIONS).contains(&n)
+            && self.split.iter().all(|n| (25..=75).contains(n))
+            && self.active < n
+            && self.visible.contains(&self.active)
+            && self.visible.len() <= capacity(&self.layout)
+            && self
+                .visible
+                .iter()
+                .enumerate()
+                .all(|(i, &index)| index < n && !self.visible[..i].contains(&index))
+            && self.tabs.iter().all(|tab| match tab {
+                TabRef::Ssh(name) => alias(name).is_ok(),
+                TabRef::Local(name) => {
+                    matches!(name.as_str(), "powershell" | "cmd" | "bash" | "sh")
+                }
+            })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
     pub theme: String,
     pub font: u16,
     pub blink: bool,
+    pub confirm_tab_close: bool,
     pub scrollback: u16,
+    pub layout: String,
+    workspace: Option<Workspace>,
 }
 impl Default for UiPrefs {
     fn default() -> Self {
@@ -568,7 +647,10 @@ impl Default for UiPrefs {
             theme: "dark".into(),
             font: 14,
             blink: true,
+            confirm_tab_close: true,
             scrollback: 3500,
+            layout: "single".into(),
+            workspace: None,
         }
     }
 }
@@ -609,12 +691,18 @@ pub fn write_ui(app: &App, p: UiPrefs) -> Res<()> {
     if !matches!(p.theme.as_str(), "dark" | "light")
         || !(11..=25).contains(&p.font)
         || p.scrollback > 15000
+        || capacity(&p.layout) == 0
+        || p.workspace.as_ref().is_some_and(|plan| !plan.valid())
     {
         return Err(err("显示设置超出可用范围"));
     }
     let mut r = app.records.lock().unwrap();
-    r.ui = p;
-    persist(&r)
+    let previous = std::mem::replace(&mut r.ui, p);
+    if let Err(e) = persist(&r) {
+        r.ui = previous;
+        return Err(e);
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 pub struct SessionChange {
@@ -676,4 +764,39 @@ pub fn update_session_prefs(app: &App, c: SessionChange) -> Res<()> {
         }
     }
     persist(&r)
+}
+
+#[test]
+fn workspace_contains_only_profile_and_shell_references() {
+    let item = json!({"type":"ssh","name":"server"});
+    let mut plan = json!({"layout":"columns","tabs":[item,{"type":"local","name":"cmd"}],"active":1,"visible":[0,1]});
+    let valid = |v: &Value| serde_json::from_value::<Workspace>(v.clone()).is_ok_and(|p| p.valid());
+    assert!(valid(&plan));
+    plan["split"] = json!([24, 75]);
+    assert!(!valid(&plan));
+    plan["split"] = json!([25, 75]);
+    assert!(valid(&plan));
+    plan["visible"] = json!([1, 1]);
+    assert!(!valid(&plan));
+    plan["visible"] = json!([1, 2]);
+    assert!(!valid(&plan));
+    plan["visible"] = json!([0, 1]);
+    plan["tabs"][1]["name"] = json!("unknown");
+    assert!(!valid(&plan));
+    plan["tabs"][1]["name"] = json!("cmd");
+    plan["tabs"][0]["password"] = json!("unexpected");
+    assert!(!valid(&plan));
+}
+
+#[test]
+fn tab_close_confirmation_defaults_on_and_can_be_restored() {
+    let mut prefs: UiPrefs = serde_json::from_value(json!({"theme":"light"})).unwrap();
+    assert!(prefs.confirm_tab_close);
+    for enabled in [false, true] {
+        prefs.confirm_tab_close = enabled;
+        let saved = serde_json::to_vec(&prefs).unwrap();
+        prefs = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(prefs.confirm_tab_close, enabled);
+        assert_eq!(prefs.theme, "light");
+    }
 }

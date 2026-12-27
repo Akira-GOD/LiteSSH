@@ -9,6 +9,14 @@ pub(super) fn forget_password(name: &str) -> Res<()> {
 pub(super) fn reconcile_password(name: &str, p: &Profile) -> Res<()> {
     credential_vault::invalidate_changed(name, p)
 }
+#[path = "host_repair.rs"]
+mod host_repair;
+#[path = "session_api.rs"]
+mod session_api;
+#[path = "sftp.rs"]
+mod sftp;
+#[path = "ssh_prompt.rs"]
+mod ssh_prompt;
 #[path = "gui_tools.rs"]
 mod support;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -16,8 +24,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
-    io::{BufReader, BufWriter, Read},
-    process::{Child as Process, ChildStdin, ChildStdout, Stdio},
+    io::Read,
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -34,7 +42,6 @@ mod native_window;
 mod updater;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 pub use updater::run_helper as run_update_helper;
-const MAX_FILE: usize = 32 * 1024 * 1024;
 const MAX_TERMINAL: usize = 1024 * 1024;
 const MAX_SESSIONS: usize = 16;
 
@@ -51,6 +58,7 @@ struct Session {
     saved: Option<String>,
     encoding: String,
     auth: Arc<Mutex<AuthInfo>>,
+    prompt: Option<ssh_prompt::Bridge>,
     panels: Arc<Mutex<Option<PanelTarget>>>,
     panel_active: Arc<AtomicBool>,
 }
@@ -72,7 +80,9 @@ impl Session {
 }
 #[derive(Default)]
 struct AuthInfo {
+    offer: Option<host_repair::Offer>,
     connected: bool,
+    pending_log: bool,
     problem: &'static str,
 }
 fn auth_details(log: &str, state: &mut AuthInfo) {
@@ -89,9 +99,15 @@ fn auth_details(log: &str, state: &mut AuthInfo) {
         state.connected = true;
     }
     for (pattern, code) in [
+        ("REVOKED HOST KEY", "revoked"),
+        ("has been revoked", "revoked"),
+        ("REMOTE HOST IDENTIFICATION HAS CHANGED", "changed"),
+        (
+            "Failed to add the host to the list of known hosts",
+            "unsaved",
+        ),
         ("Permission denied", "auth"),
         ("Host key verification failed", "hostkey"),
-        ("REMOTE HOST IDENTIFICATION HAS CHANGED", "hostkey"),
         ("Connection refused", "refused"),
         ("Connection timed out", "timeout"),
         ("Could not resolve hostname", "dns"),
@@ -182,8 +198,8 @@ fn dims(rows: u16, cols: u16) -> PtySize {
 }
 
 fn password_options(p: &Profile, timeout: u16) -> Res<Vec<String>> {
-    // Password auth always uses a known host, a fixed route, and no alternate
-    // authentication. A known application proxy is allowed, SSH jumps are not.
+    // Authentication stays on the configured route. Only the foreground PTY
+    // can ask to enroll a new key. Background connections require a known key.
     let proxy = p
         .proxy
         .as_ref()
@@ -191,7 +207,6 @@ fn password_options(p: &Profile, timeout: u16) -> Res<Vec<String>> {
             proxy.ssh_option(&p.host, p.port)
         })?;
     Ok([
-        "StrictHostKeyChecking=yes".to_owned(),
         "BatchMode=no".into(),
         "PasswordAuthentication=yes".into(),
         "PreferredAuthentications=password".into(),
@@ -213,12 +228,12 @@ fn password_options(p: &Profile, timeout: u16) -> Res<Vec<String>> {
     .collect())
 }
 fn new_session(
+    app: &App,
     p: &Profile,
     size: PtySize,
     forward: Option<(String, String)>,
     saved: Option<String>,
-    ask: Option<&AskVars>,
-    verify_only: bool,
+    password: Option<Arc<Secret>>,
     prefs: SessionPrefs,
 ) -> Res<Arc<Session>> {
     let b = Backend::find()?;
@@ -237,7 +252,7 @@ fn new_session(
         .filter(|(flag, _)| flag == "-R")
         .and_then(|(_, spec)| spec.split(':').nth(1))
         .and_then(|port| port.parse::<u16>().ok());
-    let tracked = (forward.is_none() && !verify_only) || tcp_forward.is_some();
+    let tracked = forward.is_none() || tcp_forward.is_some();
     let probe = if tracked {
         // Remote forwarding is not ready until the server accepts its listener.
         // A local callback is sufficient for normal sessions and local/SOCKS
@@ -277,6 +292,10 @@ fn new_session(
             );
         }
         Some(AuthProbe {
+            retry: forward.is_none().then(|| PanelTarget {
+                profile: p.clone(),
+                password: password.clone(),
+            }),
             log,
             marker: marker.into_bytes(),
             remote_port,
@@ -285,25 +304,9 @@ fn new_session(
     } else {
         None
     };
-    if let Some(ask) = ask {
-        let exe = env::current_exe()?;
-        cmd.env("SSH_ASKPASS", exe);
-        cmd.env("SSH_ASKPASS_REQUIRE", "force");
-        cmd.env("DISPLAY", "litessh");
-        cmd.env("LITESSH_ASKPASS_ID", &ask.token);
-        cmd.env("LITESSH_ASKPASS_HOST", &ask.host);
-        cmd.env(
-            "LITESSH_ASKPASS_PROMPT_VALUE",
-            format!("{}@{}'s password:", p.user, p.host),
-        );
+    if password.is_some() {
         args.splice(0..0, password_options(p, prefs.timeout)?);
-    } else {
-        cmd.env("SSH_ASKPASS_REQUIRE", "never");
-        cmd.env_remove("LITESSH_ASKPASS_ID");
-        cmd.env_remove("LITESSH_ASKPASS_HOST");
-        cmd.env_remove("LITESSH_ASKPASS_PROMPT_VALUE");
-    }
-    if prefs.auth == "key" && ask.is_none() && !verify_only {
+    } else if prefs.auth == "key" {
         args.splice(
             0..0,
             [
@@ -316,27 +319,17 @@ fn new_session(
             ],
         );
     }
-    if verify_only {
-        let strict = [
-            "StrictHostKeyChecking=ask".to_owned(),
-            "BatchMode=no".into(),
-            "PreferredAuthentications=none".into(),
-            "NumberOfPasswordPrompts=0".into(),
-            "PubkeyAuthentication=no".into(),
-            p.proxy
-                .as_ref()
-                .map_or(Ok("ProxyCommand=none".into()), |proxy| {
-                    proxy.ssh_option(&p.host, p.port)
-                })?,
-            "ProxyJump=none".into(),
-            "ControlMaster=no".into(),
-            "ControlPath=none".into(),
-            "CanonicalizeHostname=no".into(),
-            format!("HostName={}", p.host),
-            format!("ConnectTimeout={}", prefs.timeout),
-        ];
-        args.splice(0..0, strict.into_iter().flat_map(|v| ["-o".to_owned(), v]));
-    }
+    let bridge = ssh_prompt::Bridge::attach(&mut cmd, app, p, password)?;
+    // OpenSSH owns host matching, the handshake, and known_hosts persistence.
+    args.splice(
+        0..0,
+        [
+            "-o".into(),
+            "StrictHostKeyChecking=ask".into(),
+            "-o".into(),
+            "FingerprintHash=sha256".into(),
+        ],
+    );
     if forward
         .as_ref()
         .is_some_and(|(kind, _)| kind == "key-debug")
@@ -376,7 +369,7 @@ fn new_session(
     cmd.args(args);
     cmd.env("TERM", "xterm-256color");
     let log = probe.as_ref().and_then(|p| p.log.clone());
-    let result = pty_command(cmd, size, saved, prefs.encoding, probe);
+    let result = pty_command(cmd, size, saved, prefs.encoding, probe, Some(bridge));
     if result.is_err() {
         if let Some(log) = log {
             let _ = fs::remove_file(log);
@@ -385,6 +378,7 @@ fn new_session(
     result
 }
 struct AuthProbe {
+    retry: Option<PanelTarget>,
     log: Option<PathBuf>,
     marker: Vec<u8>,
     remote_port: Option<u16>,
@@ -489,6 +483,7 @@ fn pty_command(
     saved: Option<String>,
     encoding: String,
     probe: Option<AuthProbe>,
+    prompt: Option<ssh_prompt::Bridge>,
 ) -> Res<Arc<Session>> {
     let pair = native_pty_system().openpty(size)?;
     let child = pair.slave.spawn_command(cmd)?;
@@ -507,6 +502,7 @@ fn pty_command(
     let alive = panel_active.clone();
     let mut marker = MarkerFilter::default();
     if let Some(AuthProbe {
+        mut retry,
         log: Some(log),
         marker: marker_bytes,
         remote_port,
@@ -514,10 +510,14 @@ fn pty_command(
     }) = probe
     {
         marker = MarkerFilter::new(marker_bytes);
+        auth.lock().unwrap().pending_log = true;
         let a = auth.clone();
         let o = out.clone();
         thread::spawn(move || {
             loop {
+                // An early rejection may close the PTY before the first log
+                // sample. Always collect that final reason before closing the tab.
+                let closed = o.lock().unwrap().closed;
                 if !a.lock().unwrap().connected {
                     if let Ok(f) = fs::File::open(&log) {
                         let mut buf = Vec::new();
@@ -525,6 +525,17 @@ fn pty_command(
                         let data = String::from_utf8_lossy(&buf);
                         let mut info = a.lock().unwrap();
                         auth_details(&data, &mut info);
+                        if closed && !info.connected && info.problem == "changed" {
+                            info.offer = retry
+                                .take()
+                                .and_then(|target| host_repair::Offer::from_log(target, &data));
+                            if info.offer.is_some() {
+                                host_repair::expire(&a);
+                            }
+                        }
+                        if info.connected {
+                            retry.take();
+                        }
                         if let Some(port) = remote_port {
                             info.connected = remote_forward_ready(&data, port);
                         } else if is_forward {
@@ -535,7 +546,8 @@ fn pty_command(
                         }
                     }
                 }
-                if o.lock().unwrap().closed {
+                if closed {
+                    a.lock().unwrap().pending_log = false;
                     break;
                 }
                 thread::sleep(Duration::from_millis(125));
@@ -571,7 +583,9 @@ fn pty_command(
             if ready {
                 let mut status = state.lock().unwrap();
                 status.connected = true;
-                status.problem = "";
+                if status.problem != "unsaved" {
+                    status.problem = "";
+                }
             }
             push(&visible);
         }
@@ -588,6 +602,7 @@ fn pty_command(
         saved,
         encoding,
         auth,
+        prompt,
         panels,
         panel_active,
     }))
@@ -615,13 +630,24 @@ fn term_output(s: &Session, cursor: u64) -> Http {
     let next = start + off as u64 + bytes.len() as u64;
     let mut r = Http::bytes("application/octet-stream", bytes);
     r.extra.push(("X-Lite-Next", next.to_string()));
+    if !x.closed {
+        if let Some(id) = s.prompt.as_ref().and_then(ssh_prompt::Bridge::pending_id) {
+            r.extra.push(("X-Lite-Question", id));
+        }
+    }
     let auth = s.auth.lock().unwrap();
     r.extra
         .push(("X-Lite-Authenticated", auth.connected.to_string()));
-    r.extra.push(("X-Lite-Problem", auth.problem.into()));
+    if let Some(offer) = &auth.offer {
+        r.extra.push(("X-Lite-Question", offer.id.clone()));
+    } else if auth.problem != "changed" || !auth.pending_log {
+        r.extra.push(("X-Lite-Problem", auth.problem.into()));
+    }
 
-    r.extra
-        .push(("X-Lite-Closed", (x.closed && next == x.end).to_string()));
+    r.extra.push((
+        "X-Lite-Closed",
+        (x.closed && !auth.pending_log && auth.offer.is_none() && next == x.end).to_string(),
+    ));
     r
 }
 
@@ -717,19 +743,21 @@ fn password_session(
     }
     let id = random_id()?;
     let secret = Arc::new(secret);
-    let ask = create_ask(app, secret.clone(), None)?;
+    validate_password(&secret)?;
     let prefs = saved
         .as_deref()
         .map(|n| session_prefs(app, n))
         .unwrap_or_default();
     let encoding = prefs.encoding.clone();
-    let s = match new_session(&p, size, None, saved.clone(), Some(&ask), false, prefs) {
-        Ok(s) => s,
-        Err(e) => {
-            app.secrets.lock().unwrap().remove(&ask.token);
-            return Err(e);
-        }
-    };
+    let s = new_session(
+        app,
+        &p,
+        size,
+        None,
+        saved.clone(),
+        Some(secret.clone()),
+        prefs,
+    )?;
     s.enable_panels(p.clone(), Some(secret));
     sessions.insert(id.clone(), s);
     Ok(Http::json(
@@ -782,15 +810,6 @@ struct Size {
     rows: u16,
     cols: u16,
 }
-#[derive(Deserialize)]
-struct Remote {
-    path: String,
-    #[serde(default)]
-    dest: String,
-    #[serde(default)]
-    dir: bool,
-}
-
 fn body(req: &mut Request, limit: usize) -> Res<Vec<u8>> {
     if req.body_length().is_some_and(|n| n > limit) {
         return Err(err("请求内容超过大小限制"));
@@ -812,16 +831,6 @@ fn header(req: &Request, name: &str) -> Option<String> {
         .iter()
         .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
         .map(|h| h.value.as_str().to_owned())
-}
-fn unhex(s: &str) -> Res<String> {
-    if s.len() > 16384 || !s.len().is_multiple_of(2) || !s.is_ascii() {
-        return Err(err("路径编码错误"));
-    }
-    let mut out = Vec::new();
-    for i in (0..s.len()).step_by(2) {
-        out.push(u8::from_str_radix(&s[i..i + 2], 16)?);
-    }
-    Ok(String::from_utf8(out)?)
 }
 fn session(app: &App, id: &str) -> Res<Arc<Session>> {
     app.sessions
@@ -858,6 +867,7 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
         (false, "/api/prefs") => {
             let mut v = read_prefs(app);
             v["password_vault"] = json!(cfg!(windows));
+            v["shells"] = json!(session_api::available());
             return Ok(Http::json(v));
         }
         (true, "/api/prefs/ui") => {
@@ -995,33 +1005,6 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             };
             return password_session(app, p, Some(name), dims(a.rows, a.cols), secret);
         }
-        (true, "/api/verify-host") => {
-            let bytes = Zeroizing::new(body(req, 8192)?);
-            let a = serde_json::from_slice::<PasswordOpen>(&bytes)?;
-            drop(bytes);
-            let secret = Secret(a.password);
-            if !secret.0.is_empty() {
-                return Err(err("核对主机指纹时请不要发送密码"));
-            }
-            let (user, host) = destination(&format!("{}@{}", a.user, a.host))?;
-            let (p, _) = password_profile(&a.name, user, host, a.port)?;
-            let mut sessions = app.sessions.lock().unwrap();
-            if sessions.len() >= MAX_SESSIONS {
-                return Err(err("最多同时打开 16 个会话"));
-            }
-            let id = random_id()?;
-            let s = new_session(
-                &p,
-                dims(a.rows, a.cols),
-                None,
-                None,
-                None,
-                true,
-                SessionPrefs::default(),
-            )?;
-            sessions.insert(id.clone(), s);
-            return Ok(Http::json(json!({"id":id,"label":p.host})));
-        }
         (true, "/api/password") => {
             let bytes = Zeroizing::new(body(req, 8192)?);
             let a = serde_json::from_slice::<PasswordOpen>(&bytes)?;
@@ -1031,82 +1014,10 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
             let (p, saved) = password_profile(&a.name, user, host, a.port)?;
             return password_session(app, p, saved, dims(a.rows, a.cols), secret);
         }
-        (true, "/api/open") => {
-            let a: Open = data(req)?;
-            let mut sessions = app.sessions.lock().unwrap();
-            if sessions.len() >= MAX_SESSIONS {
-                return Err(err("最多同时打开 16 个会话"));
-            }
-            let id = random_id()?;
-            let forward = if a.kind.is_empty() {
-                None
-            } else {
-                Some((a.kind, a.spec))
-            };
-            let n = alias(&a.name)?;
-            let history_name = if forward.is_none() {
-                Some(n.clone())
-            } else {
-                None
-            };
-            let prefs = session_prefs(app, &n);
-            let encoding = prefs.encoding.clone();
-            let profile = load(&n)?;
-            let normal = forward.is_none();
-            let s = new_session(
-                &profile,
-                dims(a.rows, a.cols),
-                forward,
-                history_name,
-                None,
-                false,
-                prefs,
-            )?;
-            if normal {
-                s.enable_panels(profile, None);
-            }
-            sessions.insert(id.clone(), s);
-            return Ok(Http::json(json!({"id":id,"encoding":encoding})));
-        }
-        (true, "/api/files/upload") => {
-            let _job = panel_job(app)?;
-            let session = panel_session(app, req)?;
-            let path = unhex(&header(req, "X-Lite-Path").ok_or_else(|| err("缺少路径"))?)?;
-            let bytes = body(req, MAX_FILE)?;
-            let mut f = Sftp::open(app, &session)?;
-            f.upload(&path, &bytes)?;
-            return Ok(ok());
-        }
-        (
-            true,
-            "/api/files/list"
-            | "/api/files/download"
-            | "/api/files/mkdir"
-            | "/api/files/rename"
-            | "/api/files/remove",
-        ) => {
-            let _job = panel_job(app)?;
-            let session = panel_session(app, req)?;
-            let a: Remote = data(req)?;
-            let mut s = Sftp::open(app, &session)?;
-            return Ok(match path {
-                "/api/files/list" => Http::json(s.list(&a.path)?),
-                "/api/files/download" => {
-                    Http::bytes("application/octet-stream", s.download(&a.path)?)
-                }
-                "/api/files/mkdir" => {
-                    s.mkdir(&a.path)?;
-                    ok()
-                }
-                "/api/files/rename" => {
-                    s.rename(&a.path, &a.dest)?;
-                    ok()
-                }
-                _ => {
-                    s.remove(&a.path, a.dir)?;
-                    ok()
-                }
-            });
+        (true, "/api/open") => return session_api::open_ssh(app, req),
+        (true, "/api/local") => return session_api::open_local(app, req),
+        (true, route) if route.starts_with("/api/files/") => {
+            return sftp::dispatch(app, req, route)
         }
         (true, "/api/status") => {
             let _job = panel_job(app)?;
@@ -1116,67 +1027,7 @@ fn work(app: &App, req: &mut Request, path: &str) -> Res<Http> {
         _ => {}
     }
     if let Some(rest) = path.strip_prefix("/api/session/") {
-        let (id, op) = rest.split_once('/').ok_or_else(|| err("会话路径错误"))?;
-        let (action, query) = op.split_once('?').unwrap_or((op, ""));
-        let sess = session(app, id)?;
-        match (is_post, action) {
-            (false, "out") => {
-                return Ok(term_output(
-                    &sess,
-                    query
-                        .strip_prefix("from=")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0),
-                ))
-            }
-            (true, "in") => {
-                let b = body(req, 65536)?;
-                let mut w = sess.input.lock().unwrap();
-                w.write_all(&encode_terminal(&sess.encoding, &b)?)?;
-                w.flush()?;
-                return Ok(ok());
-            }
-            (true, "command") => {
-                let a: Enter = data(req)?;
-                let line = a.command.trim_end();
-                plain(line)?;
-                if line.trim().is_empty() || line.len() > 2048 {
-                    return Err(err("只接受 1–2048 字节的单行命令"));
-                }
-                if sess.out.lock().unwrap().closed {
-                    return Err(err("终端已断开"));
-                }
-                if !sess.auth.lock().unwrap().connected {
-                    return Err(err("等待 SSH 认证完成后再发送命令，输密码请使用终端。"));
-                }
-                {
-                    let mut w = sess.input.lock().unwrap();
-                    w.write_all(&encode_terminal(&sess.encoding, line.as_bytes())?)?;
-                    w.write_all(b"\r")?;
-                    w.flush()?;
-                }
-                let mut warning = None;
-                if a.save {
-                    if let Some(n) = sess.saved.as_deref() {
-                        if let Err(e) = log_command(app, n, line) {
-                            warning = Some(e.to_string());
-                        }
-                    }
-                }
-                return Ok(Http::json(json!({"ok":true,"warning":warning})));
-            }
-            (true, "size") => {
-                let z: Size = data(req)?;
-                sess.master.lock().unwrap().resize(dims(z.rows, z.cols))?;
-                return Ok(ok());
-            }
-            (true, "close") => {
-                sess.disable_panels();
-                app.sessions.lock().unwrap().remove(id);
-                return Ok(ok());
-            }
-            _ => {}
-        }
+        return session_api::dispatch(app, req, rest, is_post);
     }
     Ok(Http::error(404, "这个操作不存在"))
 }
@@ -1190,6 +1041,10 @@ fn handle(app: &App, mut req: Request) {
             .is_some_and(|v| v != format!("http://{}", app.host))
     {
         Http::error(403, "仅供本机应用窗口访问").send(req);
+        return;
+    }
+    if url == "/_prompt" {
+        ssh_prompt::receive(app, req);
         return;
     }
     if url == "/_ask" {
@@ -1222,6 +1077,30 @@ fn handle(app: &App, mut req: Request) {
         return;
     }
     let asset: Option<(&str, &[u8])> = match url.as_str() {
+        "/workspace.css" => Some((
+            "text/css; charset=utf-8",
+            include_bytes!("ui/workspace.css"),
+        )),
+        "/addon-search.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("ui/addon-search.js"),
+        )),
+        "/transfers.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("ui/transfers.js"),
+        )),
+        "/remote-files.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("ui/remote-files.js"),
+        )),
+        "/terminal-actions.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("ui/terminal-actions.js"),
+        )),
+        "/workspace.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("ui/workspace.js"),
+        )),
         "/app.css" => Some(("text/css; charset=utf-8", include_bytes!("ui/app.css"))),
         "/app.js" => Some((
             "text/javascript; charset=utf-8",
@@ -1575,268 +1454,6 @@ fn metrics_distinguish_unavailable_from_zero() {
 fn pair_numbers(s: &str) -> Option<(f64, f64)> {
     let mut x = s.split_whitespace();
     Some((x.next()?.parse().ok()?, x.next()?.parse().ok()?))
-}
-
-// SFTP v3 over an OpenSSH-authenticated subsystem. All paths are protocol strings, not shell text.
-struct Sftp {
-    child: Process,
-    stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    id: u32,
-    panel_active: Arc<AtomicBool>,
-}
-impl Drop for Sftp {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-fn u32v(v: &mut Vec<u8>, x: u32) {
-    v.extend(x.to_be_bytes());
-}
-fn u64v(v: &mut Vec<u8>, x: u64) {
-    v.extend(x.to_be_bytes());
-}
-fn strv(v: &mut Vec<u8>, s: &[u8]) {
-    u32v(v, s.len() as u32);
-    v.extend(s);
-}
-fn take<'a>(v: &mut &'a [u8], n: usize) -> Res<&'a [u8]> {
-    if v.len() < n {
-        return Err(err("SFTP 返回的包不完整"));
-    }
-    let (front, tail) = v.split_at(n);
-    *v = tail;
-    Ok(front)
-}
-fn read32(v: &mut &[u8]) -> Res<u32> {
-    Ok(u32::from_be_bytes(take(v, 4)?.try_into()?))
-}
-fn read64(v: &mut &[u8]) -> Res<u64> {
-    Ok(u64::from_be_bytes(take(v, 8)?.try_into()?))
-}
-fn reads<'a>(v: &mut &'a [u8]) -> Res<&'a [u8]> {
-    let n = read32(v)?;
-    take(v, n as usize)
-}
-fn textpath(p: &str) -> Res<Vec<u8>> {
-    plain(p)?;
-    if p.is_empty() {
-        return Err(err("远端路径不能为空"));
-    }
-    let mut v = Vec::new();
-    strv(&mut v, p.as_bytes());
-    Ok(v)
-}
-fn status(v: &[u8]) -> Res<u32> {
-    let mut v = v;
-    let n = read32(&mut v)?;
-    if n <= 1 {
-        return Ok(n);
-    }
-    let why = String::from_utf8_lossy(reads(&mut v).unwrap_or_default());
-    Err(err(format!("SFTP 错误 {n}：{why}")))
-}
-fn attrs(v: &mut &[u8]) -> Res<(u64, u32, u32)> {
-    let flags = read32(v)?;
-    let size = if flags & 1 != 0 { read64(v)? } else { 0 };
-    if flags & 2 != 0 {
-        take(v, 8)?;
-    }
-    let mode = if flags & 4 != 0 { read32(v)? } else { 0 };
-    let mtime = if flags & 8 != 0 {
-        read32(v)?;
-        read32(v)?
-    } else {
-        0
-    };
-    if flags & 0x80000000 != 0 {
-        let n = read32(v)?;
-        for _ in 0..n {
-            reads(v)?;
-            reads(v)?;
-        }
-    }
-    Ok((size, mode, mtime))
-}
-impl Sftp {
-    fn open(app: &App, session: &Session) -> Res<Self> {
-        let PanelTransport {
-            command: mut cmd,
-            args,
-            host,
-            password,
-            ask: _ask,
-        } = background(app, session)?;
-        let mut child = cmd
-            .args(args)
-            .args(["-T", "-s", "--", &host, "sftp"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let stdin = BufWriter::new(child.stdin.take().unwrap());
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut s = Self {
-            child,
-            stdin,
-            stdout,
-            id: 0,
-            panel_active: session.panel_active.clone(),
-        };
-        s.send(&[1, 0, 0, 0, 3])?;
-        let r=s.recv().map_err(|_| if password {
-            err("无法读取服务器文件。后台沿用本次 SSH 密码；请确认服务器允许 SFTP")
-        } else {
-            err("无法读取服务器文件。请确认服务器支持 SFTP，并使用密钥、ssh-agent 或选择密码登录后重连")
-        })?;
-        if r.first() != Some(&2) || read32(&mut &r[1..])? != 3 {
-            return Err(err("服务器未提供 SFTP v3"));
-        }
-        Ok(s)
-    }
-    fn recv(&mut self) -> Res<Vec<u8>> {
-        let mut n = [0u8; 4];
-        self.stdout.read_exact(&mut n)?;
-        let count = u32::from_be_bytes(n) as usize;
-        if count == 0 || count > 2 * 1024 * 1024 {
-            return Err(err("SFTP 数据包长度超出限制"));
-        }
-        let mut b = vec![0; count];
-        self.stdout.read_exact(&mut b)?;
-        Ok(b)
-    }
-    fn send(&mut self, data: &[u8]) -> Res<()> {
-        if !self.panel_active.load(Ordering::Acquire) {
-            return Err(err("SSH 已断开"));
-        }
-        self.stdin.write_all(&(data.len() as u32).to_be_bytes())?;
-        self.stdin.write_all(data)?;
-        self.stdin.flush()?;
-        Ok(())
-    }
-    fn ask(&mut self, code: u8, v: Vec<u8>) -> Res<(u8, Vec<u8>)> {
-        self.id += 1;
-        let mut q = vec![code];
-        u32v(&mut q, self.id);
-        q.extend(v);
-        self.send(&q)?;
-        let packet = self.recv()?;
-        let mut x = packet.as_slice();
-        let msg = take(&mut x, 1)?[0];
-        if read32(&mut x)? != self.id {
-            return Err(err("SFTP 请求号不匹配"));
-        }
-        Ok((msg, x.to_vec()))
-    }
-    fn expect(&mut self, code: u8, v: Vec<u8>, result: u8) -> Res<Vec<u8>> {
-        let (kind, v) = self.ask(code, v)?;
-        if kind == result {
-            return Ok(v);
-        }
-        if kind == 101 {
-            status(&v)?;
-        }
-        Err(err("服务器返回了意外的 SFTP 响应"))
-    }
-    fn yes(&mut self, code: u8, v: Vec<u8>) -> Res<()> {
-        let bytes = self.expect(code, v, 101)?;
-        if status(&bytes)? != 0 {
-            return Err(err("SFTP 操作未成功"));
-        }
-        Ok(())
-    }
-    fn list(&mut self, path: &str) -> Res<Value> {
-        let resolved = self.expect(16, textpath(path)?, 104)?;
-        let mut c = resolved.as_slice();
-        if read32(&mut c)? == 0 {
-            return Err(err("远端路径不存在"));
-        }
-        let path = String::from_utf8(reads(&mut c)?.to_vec())?;
-        let handle = self.expect(11, textpath(&path)?, 102)?;
-        let mut items = Vec::new();
-        while items.len() < 2000 {
-            let (kind, v) = self.ask(12, handle.clone())?;
-            if kind == 101 {
-                if status(&v)? == 1 {
-                    break;
-                }
-                return Err(err("SFTP 目录响应有误"));
-            }
-            if kind != 104 {
-                return Err(err("SFTP 目录响应有误"));
-            }
-            let mut x = v.as_slice();
-            let n = read32(&mut x)?;
-            for _ in 0..n {
-                let raw = reads(&mut x)?;
-                reads(&mut x)?;
-                let (size, mode, mtime) = attrs(&mut x)?;
-                if let Ok(name) = std::str::from_utf8(raw) {
-                    if name != "." && name != ".." && !name.contains('/') && plain(name).is_ok() {
-                        items.push(json!({"name":name,"size":size,"dir":mode&0o170000==0o040000,"link":mode&0o170000==0o120000,"mtime":mtime}));
-                    }
-                }
-            }
-        }
-        self.yes(4, handle)?;
-        Ok(json!({"path":path,"entries":items,"truncated":items.len()>=2000}))
-    }
-    fn download(&mut self, path: &str) -> Res<Vec<u8>> {
-        let mut q = textpath(path)?;
-        u32v(&mut q, 1);
-        u32v(&mut q, 0);
-        let handle = self.expect(3, q, 102)?;
-        let mut out = Vec::new();
-        loop {
-            let mut q = handle.clone();
-            u64v(&mut q, out.len() as u64);
-            u32v(&mut q, 32768);
-            let (kind, v) = self.ask(5, q)?;
-            if kind == 101 && status(&v)? == 1 {
-                break;
-            }
-            if kind != 103 {
-                return Err(err("SFTP 文件读取失败"));
-            }
-            let packet = reads(&mut &v[..])?;
-            if packet.is_empty() {
-                break;
-            }
-            if out.len() + packet.len() > MAX_FILE {
-                return Err(err("单个文件上限为 32 MiB，请用终端里的原生工具传大文件"));
-            }
-            out.extend(packet);
-        }
-        self.yes(4, handle)?;
-        Ok(out)
-    }
-    fn upload(&mut self, path: &str, bytes: &[u8]) -> Res<()> {
-        let mut q = textpath(path)?;
-        u32v(&mut q, 2 | 8 | 32);
-        u32v(&mut q, 0); // write, create, exclusive
-        let h = self.expect(3, q, 102)?;
-        for (i, chunk) in bytes.chunks(32768).enumerate() {
-            let mut q = h.clone();
-            u64v(&mut q, (i * 32768) as u64);
-            strv(&mut q, chunk);
-            self.yes(6, q)?;
-        }
-        self.yes(4, h)
-    }
-    fn mkdir(&mut self, path: &str) -> Res<()> {
-        let mut q = textpath(path)?;
-        u32v(&mut q, 0);
-        self.yes(14, q)
-    }
-    fn remove(&mut self, path: &str, dir: bool) -> Res<()> {
-        self.yes(if dir { 15 } else { 13 }, textpath(path)?)
-    }
-    fn rename(&mut self, src: &str, dst: &str) -> Res<()> {
-        let mut q = textpath(src)?;
-        q.extend(textpath(dst)?);
-        self.yes(18, q)
-    }
 }
 
 #[cfg(test)]

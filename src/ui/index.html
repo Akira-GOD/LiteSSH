@@ -1,19 +1,70 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LiteSSH · 服务器工作台</title><link rel="stylesheet" href="/xterm.css"><link rel="stylesheet" href="/app.css"><script defer src="/xterm.js"></script><script defer src="/fit.js"></script><script defer src="/app.js"></script></head>
-<body><header class="top"><div class="brand"><span class="logo">›_</span><div><strong>LiteSSH</strong><span>服务器工作台</span></div></div><div id="window-drag" hidden aria-hidden="true"></div><div class="topright"><span class="local-pill"><i></i>仅本机</span><button id="password-open" class="quiet">密码直连</button><button id="keys-open" class="quiet">密钥管理器</button><button id="theme-toggle" class="quiet" title="切换深浅主题" aria-label="切换深浅主题">☼</button><button id="settings-open" class="quiet">设置</button><button id="quit" class="quiet">退出程序</button></div><div id="window-controls" hidden role="group" aria-label="窗口控制">
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LiteSSH · 服务器工作台</title><link rel="stylesheet" href="/xterm.css"><link rel="stylesheet" href="/app.css"><script defer src="/xterm.js"></script><script defer src="/fit.js"></script><link rel="stylesheet" href="/workspace.css">
+<script defer src="/addon-search.js"></script>
+<script type="module" src="/app.js"></script></head>
+<body><header class="top"><div class="brand"><span class="logo">›_</span><div><strong>LiteSSH</strong><span>服务器工作台</span></div></div><div id="window-drag" hidden aria-hidden="true"></div><div class="topright"><button id="palette-open" title="命令面板 (Ctrl+Shift+P)" aria-label="命令面板"><span data-icon="search"></span><span>命令面板</span><kbd>Ctrl ⇧ P</kbd></button><button id="password-open" class="quiet">密码直连</button><button id="keys-open" class="quiet">密钥管理器</button><button id="theme-toggle" class="quiet" title="切换深浅主题" aria-label="切换深浅主题">☼</button><button id="settings-open" class="quiet">设置</button><button id="quit" class="quiet">退出程序</button></div><div id="window-controls" hidden role="group" aria-label="窗口控制">
 <button id="window-min" type="button" aria-label="最小化" title="最小化"><svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h12"/></svg></button>
 <button id="window-max" type="button" aria-label="最大化" title="最大化"><svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path class="win-max-icon" d="M2.5 2.5h11v11h-11z"/><path class="win-restore-icon" d="M6.5 5.5v-3h7v7h-3m-8-4h8v8h-8z"/></svg></button>
 <button id="window-close" type="button" aria-label="关闭窗口" title="关闭窗口"><svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M13 3 3 13"/></svg></button>
 </div></header>
 <div id="layout">
-<aside class="sidebar"><div class="side-head"><div><span class="eyebrow">WORKSPACE</span><h1>我的连接</h1></div><button id="new" class="small-add" title="新建连接">＋</button></div><label class="search"><span>⌕</span><input id="search" placeholder="搜索连接" aria-label="搜索连接"></label><div class="batch-line"><button id="select-toggle" type="button" aria-pressed="false">多选</button><span id="selection-count" class="muted"></span></div><div id="batch-controls" class="batch-actions" hidden><button id="batch-connect">连接</button><button id="batch-group">分组</button><button id="batch-star">收藏</button><button id="batch-close">断开</button></div><nav id="profiles" aria-label="保存的连接"></nav><div class="side-foot"><span class="eyebrow">SSH ENGINE</span><strong>系统 OpenSSH</strong><p>连接与凭据，仅保存在此设备。</p></div></aside>
+<aside class="sidebar"><div class="side-head"><div><h1>会话管理</h1></div><button id="new" class="small-add" title="新建连接">＋</button></div><label class="search"><span data-icon="search"></span><input id="search" placeholder="搜索连接" aria-label="搜索连接"></label><div class="batch-line"><button id="select-toggle" type="button" aria-pressed="false">多选</button><span id="selection-count" class="muted"></span></div><div id="batch-controls" class="batch-actions" hidden><button id="batch-connect">连接</button><button id="batch-group">分组</button><button id="batch-star">收藏</button><button id="batch-close">断开</button></div><nav id="profiles" aria-label="保存的连接"></nav><div class="side-foot"><div class="eyebrow">本地终端</div><div id="local-shells"></div></div></aside>
 <main class="work">
-<div id="tabs" role="tablist" aria-label="终端标签"></div>
-<div class="workspace-toolbar"><div id="scope" class="scope">未连接<span>选择一台服务器开始</span></div><div class="toolbar-actions"><button id="term-copy" disabled title="复制选中的终端文字">复制</button><button id="term-clear" disabled title="只清空屏幕，不删除命令历史">清屏</button><button id="term-disconnect" disabled>断开</button><button id="quick" disabled>快捷命令</button><button id="history-open" disabled>历史命令</button><button id="key-debug" disabled>密钥诊断</button><button id="forward" disabled title="建立本地、远程或动态 SOCKS 隧道">＋ 隧道</button></div></div>
-<div id="terminal-stage"><div id="welcome"><span class="hero-icon">›_</span><h2>连接你的服务器</h2><p>打开已有连接，或新建一个 SSH 会话。<br>终端、远程文件和状态可以在同一窗口使用。</p><button id="start" class="primary">＋ 新建连接</button></div></div>
+<div class="tab-strip">
+  <div id="tabs" role="tablist" aria-label="终端标签"></div>
+  <button id="new-tab" class="tool" title="新建终端" aria-label="新建终端" data-icon="plus"></button>
+  <button id="workspace-save" class="tool" title="保存工作区" aria-label="保存工作区" data-icon="save" disabled></button>
+  <div id="layouts" role="group" aria-label="终端布局">
+    <button class="tool" data-layout="single" data-icon="single" title="单窗" aria-label="单窗"></button>
+    <button class="tool" data-layout="columns" data-icon="columns" title="左右分屏" aria-label="左右分屏"></button>
+    <button class="tool" data-layout="rows" data-icon="rows" title="上下分屏" aria-label="上下分屏"></button>
+    <button class="tool" data-layout="grid" data-icon="grid" title="四分屏" aria-label="四分屏"></button>
+  </div>
+  <button id="focus-mode" class="tool" title="专注模式 (Ctrl+Shift+M)" aria-label="专注模式" aria-pressed="false" data-icon="focus"></button>
+</div>
+<div class="workspace-toolbar">
+  <div id="scope" class="scope">未连接<span>新建终端或选择左侧会话</span></div>
+  <div class="toolbar-actions">
+    <button class="tool" id="term-search" disabled title="查找终端内容 (Ctrl+Shift+F)" aria-label="查找终端内容" data-icon="search"></button>
+    <button class="tool" id="term-copy" disabled title="复制选中的终端文字 (Ctrl+C / Ctrl+Shift+C)" aria-label="复制选中内容" data-icon="copy"></button>
+    <button class="tool" id="term-clear" disabled title="清屏" aria-label="清屏" data-icon="clear"></button>
+    <button class="tool" id="term-reopen" disabled title="复制会话或重新连接" aria-label="复制会话或重新连接" data-icon="reopen"></button>
+    <button class="tool" id="term-disconnect" disabled title="断开并关闭" aria-label="断开并关闭" data-icon="power"></button>
+    <span class="tool-divider"></span>
+    <button id="quick" disabled>快捷命令</button><button id="history-open" disabled>历史命令</button>
+    <button id="key-debug" disabled>密钥诊断</button><button id="forward" disabled title="建立本地、远程或动态 SOCKS 隧道">＋ 隧道</button>
+  </div>
+</div>
+<div id="terminal-stage">
+  <div id="welcome">
+    <div class="launcher">
+      <div class="launcher-title"><span class="hero-icon" data-icon="terminal"></span><div><h2>打开终端</h2><p>从左侧选择连接，或启动本地 Shell</p></div></div>
+      <div class="launch-actions">
+        <button id="start" class="primary"><span data-icon="plus"></span>新建 SSH 连接</button>
+        <button id="launch-local"><span data-icon="terminal"></span>本地终端</button>
+      </div>
+      <button id="workspace-restore" hidden>恢复工作区</button>
+      <button id="launcher-switch">搜索会话与操作 <kbd>Ctrl + Shift + P</kbd></button>
+    </div>
+  </div>
+  <div id="panes"></div>
+  <div id="find-bar" role="search" hidden>
+    <input id="find-query" placeholder="查找当前终端" aria-label="查找当前终端" maxlength="256" autocomplete="off" spellcheck="false">
+    <span role="status" id="find-count"></span>
+    <button id="find-case" title="区分大小写" aria-pressed="false">Aa</button>
+    <button id="find-word" title="全字匹配" aria-pressed="false">ab</button>
+    <button id="find-prev" aria-label="上一个" title="上一个 (Shift+Enter)">↑</button>
+    <button id="find-next" aria-label="下一个" title="下一个 (Enter)">↓</button>
+    <button id="find-close" aria-label="关闭查找" title="关闭查找 (Esc)">×</button>
+  </div>
+</div>
 <form id="command-form" class="command-bar" aria-label="命令输入栏"><span class="command-symbol">›_</span><input id="command-line" aria-label="单行命令" placeholder="确认已进入远端 Shell 后输入命令" maxlength="2048" disabled autocomplete="off" spellcheck="false"><label title="请勿保存密码或令牌"><input id="command-save" type="checkbox" disabled> 记入历史</label><button id="command-send" disabled>发送命令</button></form>
-<section id="lower"><div class="panel-bar"><div class="panel-options"><button class="panel-tab selected" data-panel="overview">文件与状态</button><button class="panel-tab" data-panel="log">连接日志</button></div><button id="collapse" title="收起或展开" aria-expanded="true">收起</button></div>
-<div id="panel-body"><div id="server-overview"><section id="files-panel" aria-labelledby="files-heading"><h2 id="files-heading" class="panel-heading">远程文件</h2><div class="file-tools"><input id="path" aria-label="远程路径" value="." disabled><button id="up" type="button" title="返回上一级目录" disabled>↑ 上一级</button><button id="refresh" disabled>刷新</button><button id="upload" disabled>上传</button><button id="mkdir" disabled>新建目录</button><input id="file" type="file" hidden></div><div id="file-list" class="scroll" tabindex="0" aria-label="远程文件列表" aria-haspopup="menu"><p class="muted initial">SSH 认证成功后自动读取远程目录。</p></div></section>
+<section id="lower"><div class="panel-bar"><div class="panel-options"><button class="panel-tab selected" data-panel="overview">文件与状态</button><button class="panel-tab" data-panel="transfers">传输队列 <span id="transfer-count"></span></button><button class="panel-tab" data-panel="log">连接日志</button></div><button id="collapse" title="收起或展开" aria-expanded="true">收起</button></div>
+<div id="panel-body">
+  <section id="transfers-panel" hidden>
+    <div class="transfer-head"><span id="transfer-summary" class="muted"></span><button id="transfer-clear">清除已结束</button></div>
+    <div id="transfer-list" class="scroll"></div>
+  </section><div id="server-overview"><section id="files-panel" aria-labelledby="files-heading"><div class="files-heading"><h2 id="files-heading" class="panel-heading">远程文件</h2><input id="file-filter" type="search" placeholder="筛选文件" aria-label="筛选文件" autocomplete="off" disabled></div><div class="file-tools"><input id="path" aria-label="远程路径" value="." disabled><button id="up" type="button" title="返回上一级目录" disabled>↑ 上一级</button><button id="refresh" disabled>刷新</button><button id="upload" disabled>上传</button><button id="mkdir" disabled>新建目录</button><input id="file" type="file" multiple hidden></div><div id="file-list" class="scroll" tabindex="0" aria-label="远程文件列表" aria-haspopup="menu"><p class="muted initial">SSH 认证成功后自动读取远程目录。</p></div></section>
 <section id="stats-panel" aria-labelledby="stats-heading"><div class="stats-heading-row"><h2 id="stats-heading" class="panel-heading">服务器状态</h2><span id="stats-live" class="monitor-pill" hidden>自动刷新</span></div><div id="stats-list"><p class="muted initial">SSH 认证成功后自动读取状态。支持 Linux / OpenWrt。</p></div></section></div><div id="log-panel" hidden><div class="file-tools"><label>范围 <select id="log-filter"><option value="active">当前会话</option><option value="all">全部会话</option><option value="errors">仅错误</option></select></label><button id="log-clear">清空显示</button><span class="muted">仅记录连接事件</span></div><div id="log-list" class="scroll"></div></div></div></section>
 </main></div>
 <footer><span id="signal"><i></i> 本地工作台已启动</span><span id="note" role="status" aria-live="polite">等待连接</span><span class="status-end"><span id="status-meta">未连接</span><button type="button" id="app-version" aria-label="当前版本 __LITESSH_VERSION__，检查更新" title="点击检查 GitHub 更新">v__LITESSH_VERSION__</button></span></footer>
@@ -79,11 +130,11 @@
 <div class="dialog-end"><button value="cancel" formnovalidate>取消</button><button class="primary" value="open">启动隧道</button></div>
 </form></dialog>
 <dialog id="quick-dialog"><div class="dialog-head"><div><span class="eyebrow">COMMAND PALETTE</span><h2>快捷命令</h2></div><button id="quick-close" aria-label="关闭">×</button></div><p class="muted">点击即发送并执行，仅作用于当前已认证终端。请确认终端停在 Shell 提示符。</p><div id="quick-commands"></div></dialog>
-<dialog id="password-dialog"><form id="password-form" method="dialog" autocomplete="off"><div class="dialog-head"><div><span class="eyebrow">QUICK CONNECT</span><h2>用户名和密码直连</h2></div><button value="cancel" formnovalidate aria-label="关闭">×</button></div><div class="form-grid"><label class="wide">已保存连接（可选）<select id="password-profile"><option value="">临时连接，不保存地址</option></select></label><label>用户名<input name="user" required value="root" autocomplete="off"></label><label>端口<input name="port" type="number" min="1" max="65535" value="22" required></label><label class="wide">主机地址<input name="host" required placeholder="192.168.1.2"></label><label class="wide">SSH 密码<input name="password" required maxlength="512" type="password" autocomplete="new-password"><small id="direct-saved-password" hidden>已加密保存，留空使用已保存的密码。</small></label></div><p class="muted">首次连接先核对主机指纹。选择已保存连接时沿用其代理；手动输入的密码只用于本次连接，不会发送给 SSH 跳板机。</p><div class="dialog-end"><button id="verify-host" type="button">先核对指纹</button><button value="cancel" formnovalidate>取消</button><button class="primary" value="connect">立即连接</button></div></form></dialog>
+<dialog id="password-dialog"><form id="password-form" method="dialog" autocomplete="off"><div class="dialog-head"><div><span class="eyebrow">QUICK CONNECT</span><h2>用户名和密码直连</h2></div><button value="cancel" formnovalidate aria-label="关闭">×</button></div><div class="form-grid"><label class="wide">已保存连接（可选）<select id="password-profile"><option value="">临时连接，不保存地址</option></select></label><label>用户名<input name="user" required value="root" autocomplete="off"></label><label>端口<input name="port" type="number" min="1" max="65535" value="22" required></label><label class="wide">主机地址<input name="host" required placeholder="192.168.1.2"></label><label class="wide">SSH 密码<input name="password" required maxlength="512" type="password" autocomplete="new-password"><small id="direct-saved-password" hidden>已加密保存，留空使用已保存的密码。</small></label></div><p class="muted">首次连接会显示主机指纹，确认后继续登录。选择已保存连接时沿用其代理；手动输入的密码只用于本次连接，不会发送给 SSH 跳板机。</p><div class="dialog-end"><button value="cancel" formnovalidate>取消</button><button class="primary" value="connect">立即连接</button></div></form></dialog>
 <dialog id="keys-dialog" class="large-dialog"><div class="dialog-head"><div><span class="eyebrow">KEY MANAGER</span><h2>SSH 密钥管理器</h2></div><button id="keys-close" aria-label="关闭">×</button></div><p class="muted">登记私钥路径，生成新密钥或复制公钥。移除引用不会删文件。</p><div class="key-form"><button id="keys-paste" type="button" class="primary">粘贴私钥…</button></div><div id="keys-list" class="record-list"></div><form id="key-add" class="key-form"><input name="name" required maxlength="60" placeholder="密钥名称" aria-label="密钥名称"><input name="path" required placeholder="已有私钥的绝对路径" aria-label="已有私钥的绝对路径"><button>登记</button></form><form id="key-gen" class="key-form"><input name="name" required maxlength="60" placeholder="新密钥名称" aria-label="新密钥名称"><button class="primary">生成 Ed25519</button></form><p class="muted">生成时在本地终端设置密钥口令。</p><p id="key-error" class="errorline" role="alert"></p></dialog>
 <dialog id="history-dialog" class="large-dialog"><div class="dialog-head"><div><span class="eyebrow">COMMAND HISTORY</span><h2>历史命令</h2></div><button id="history-close" aria-label="关闭">×</button></div><p class="muted">只记录从命令栏发送并勾选「记入历史」的命令，不记录终端键入内容。</p><div class="history-tools"><input id="history-filter" placeholder="搜索历史" aria-label="搜索历史"><button id="history-clear">清空当前连接历史</button></div><div id="history-list" class="record-list"></div></dialog>
 <dialog id="paste-dialog" class="large-dialog"><form id="paste-form" method="dialog" autocomplete="off"><div class="dialog-head"><div><span class="eyebrow">LOCAL PRIVATE KEY</span><h2>粘贴 SSH 私钥</h2></div><button value="cancel" formnovalidate aria-label="关闭">×</button></div><div class="form-grid"><label class="wide">密钥名称<input name="keyname" required maxlength="60" placeholder="例如 N1 登录密钥"></label><label class="wide">完整私钥<textarea name="contents" required maxlength="32768" rows="7" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" autocomplete="off" autocapitalize="none" spellcheck="false"></textarea></label></div><p class="muted">把 BEGIN、正文和 END 一起粘贴。私钥只保存在当前电脑，未加口令的原私钥不会自动加密。不要粘贴 .pub 公钥或 GitHub 登录密码。</p><p id="paste-error" class="errorline" role="alert"></p><div class="dialog-end"><button id="paste-show" type="button">显示文本</button><button value="cancel" formnovalidate>取消</button><button class="primary" value="import">导入私钥</button></div></form></dialog>
-<dialog id="settings-dialog"><form id="settings-form" method="dialog"><div class="dialog-head"><div><span class="eyebrow">PREFERENCES</span><h2>显示设置</h2></div><button value="cancel" formnovalidate aria-label="关闭">×</button></div><div class="form-grid"><label>界面主题<select name="theme"><option value="dark">深色</option><option value="light">浅色</option></select></label><label>终端字号<input name="font" type="number" min="11" max="25" required></label><label>终端回滚行数<input name="scrollback" type="number" min="0" max="15000" required></label><label class="check-setting"><input name="blink" type="checkbox"> 光标闪烁</label></div><p class="muted">应用到当前和以后打开的终端。终端默认采用 Cascadia Mono / Consolas。</p><div class="update-pref"><button id="update-check" type="button">检查更新</button><span id="update-pref-state" class="muted">读取版本…</span></div><div class="dialog-end"><button value="cancel" formnovalidate>取消</button><button class="primary" value="save">保存设置</button></div></form></dialog>
+<dialog id="settings-dialog"><form id="settings-form" method="dialog"><div class="dialog-head"><div><span class="eyebrow">PREFERENCES</span><h2>终端设置</h2></div><button value="cancel" formnovalidate aria-label="关闭">×</button></div><div class="form-grid"><label>界面主题<select name="theme"><option value="dark">深色</option><option value="light">浅色</option></select></label><label>终端字号<input name="font" type="number" min="11" max="25" required></label><label>终端回滚行数<input name="scrollback" type="number" min="0" max="15000" required></label><label class="check-setting"><input name="blink" type="checkbox"> 光标闪烁</label><label class="check-setting wide" id="setting-confirm-tab"><input name="confirm_tab_close" type="checkbox"> 关闭单个标签前确认</label></div><p class="muted">应用到当前和以后打开的终端。终端默认采用 Cascadia Mono / Consolas。</p><div class="update-pref"><button id="update-check" type="button">检查更新</button><span id="update-pref-state" class="muted">读取版本…</span></div><div class="dialog-end"><button value="cancel" formnovalidate>取消</button><button class="primary" value="save">保存设置</button></div></form></dialog>
 <div id="session-menu" class="context-menu" role="menu" aria-label="会话操作" hidden></div>
 <div id="file-context-menu" class="context-menu" role="menu" aria-label="远程文件操作" hidden></div>
 <dialog id="update-dialog"><div class="dialog-head"><div><span class="eyebrow">GITHUB RELEASES</span><h2 id="update-title">发现 LiteSSH 新版本</h2></div></div><p id="update-description" class="muted"></p><div class="dialog-end"><button id="update-later">稍后</button><button id="update-apply" class="primary">更新并重启</button></div></dialog>
@@ -92,6 +143,45 @@
 <p id="app-prompt-description"></p>
 <label id="app-prompt-input-row" hidden><span id="app-prompt-input-label"></span><input id="app-prompt-input" type="text" autocomplete="off" spellcheck="false"></label>
 <label id="app-prompt-copy-row" hidden>SSH 公钥<textarea id="app-prompt-copy" rows="3" readonly spellcheck="false"></textarea></label>
-<div class="dialog-end"><button id="app-prompt-cancel" value="cancel" autofocus>取消</button><button id="app-prompt-action" class="primary" value="accept">确定</button></div>
+<div class="dialog-end">
+<label id="app-prompt-option" hidden><input id="app-prompt-check" type="checkbox"><span id="app-prompt-check-label"></span></label>
+<button id="app-prompt-cancel" value="cancel" autofocus>取消</button><button id="app-prompt-action" class="primary" value="accept">确定</button></div>
 </form></dialog>
+<div id="terminal-menu" class="context-menu" role="menu" aria-label="终端文字" hidden>
+  <button type="button" role="menuitem" data-action="copy">复制选中内容 <kbd>Ctrl+C</kbd></button>
+  <button type="button" role="menuitem" data-action="select">全选</button>
+  <button type="button" role="menuitem" data-action="all">复制全部输出</button>
+</div>
+<dialog id="ssh-question" aria-labelledby="ssh-title" aria-describedby="ssh-message">
+  <form method="dialog" autocomplete="off">
+    <div class="dialog-head"><div><span class="eyebrow">SSH</span><h2 id="ssh-title"></h2></div></div>
+    <strong id="ssh-destination"></strong>
+    <div id="ssh-host-details" hidden>
+      <div id="ssh-host" dir="ltr"></div>
+      <div id="ssh-old" hidden>原指纹<code id="ssh-previous" dir="ltr"></code></div>
+      <div class="fingerprint-label"><span id="ssh-algorithm"></span><button id="ssh-copy" type="button">复制指纹</button></div>
+      <code id="ssh-fingerprint" dir="ltr"></code>
+    </div>
+    <p id="ssh-message"></p>
+    <label id="ssh-input-row" hidden>验证信息<input type="password" id="ssh-answer" maxlength="1024" autocomplete="off" required></label>
+    <div class="dialog-end">
+      <button id="ssh-decline" value="cancel" formnovalidate autofocus>取消</button>
+      <button id="ssh-accept" value="accept" class="primary">信任并连接</button>
+    </div>
+  </form>
+</dialog>
+<div id="tab-menu" class="context-menu" role="menu" hidden></div>
+<dialog id="palette" aria-label="命令面板">
+  <div class="palette-input"><span data-icon="search"></span><input id="palette-query" role="combobox" aria-label="搜索会话与操作" aria-expanded="true" aria-controls="palette-items" aria-autocomplete="list" placeholder="搜索标签、连接、本地终端或操作…" autocomplete="off" spellcheck="false" autofocus><kbd>Esc</kbd></div>
+  <div id="palette-items" role="listbox"></div>
+  <div class="palette-hint"><span>↑ ↓ 选择</span><span>Enter 确认</span><span>Esc 关闭</span></div>
+</dialog>
+<dialog id="paste-review" aria-labelledby="paste-target">
+  <form method="dialog" autocomplete="off">
+    <div class="dialog-head"><h2 id="paste-target">确认粘贴</h2></div>
+    <p class="muted">换行可能直接执行命令。请检查内容和目标终端，必要时先编辑。</p>
+    <textarea id="paste-preview" rows="8" aria-label="待粘贴的内容" spellcheck="false"></textarea>
+    <div class="dialog-end"><button value="cancel" autofocus>取消</button><button value="paste" class="primary">确认粘贴</button></div>
+  </form>
+</dialog>
 </body></html>

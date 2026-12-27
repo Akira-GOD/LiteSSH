@@ -1,10 +1,12 @@
-"use strict";
+import {createTerminalCopy,createSshPrompt,writeClipboard} from "./terminal-actions.js";
+import {snapshot,resolveSnapshot,drawIcons,createPanes,createPalette,createSearch,createPasteGuard} from "./workspace.js";
+import {createRemoteFiles} from "./remote-files.js";
 const $ = s => document.querySelector(s);
 const token=location.hash.slice(1)||sessionStorage.getItem("litessh-token");
 if(location.hash && token){sessionStorage.setItem("litessh-token",token); history.replaceState(null,"","/");}
 const E=new TextEncoder();
-let ui={theme:"dark",font:14,blink:true,scrollback:3500},meta={};
-let selecting=false, menuProfile=null, statusLogs=[], selected=new Set(), folded=new Set();
+let ui={theme:"dark",font:14,blink:true,confirm_tab_close:true,scrollback:3500,layout:"single"},meta={};
+let selecting=false, statusLogs=[], selected=new Set(), folded=new Set();
 const defaultPrefs={group:"",favorite:false,timeout:10,encoding:"utf-8",auth:"auto"};
 function prefs(name){return {...defaultPrefs,...meta[name]};}
 const palettes={
@@ -18,7 +20,8 @@ function applyUi(){
   $("#theme-toggle").textContent=ui.theme==="dark"?"☼":"☾";
   $("#theme-toggle").title=ui.theme==="dark"?"切换浅色":"切换深色";
   for(const t of tabs){t.term.options.theme=palettes[ui.theme];t.term.options.fontSize=ui.font;t.term.options.cursorBlink=ui.blink;t.term.options.scrollback=ui.scrollback;}
-  if(active)requestAnimationFrame(()=>fit(active));
+  panes.paint(ui.layout,tabs,active);
+  requestAnimationFrame(()=>panes.layout.visible.forEach(t=>fit(t)));
 }
 function addLog(s,message,error=false){
   statusLogs.unshift({name:s?.saved||s?.name||"本地",at:Date.now(),message,error});
@@ -49,12 +52,19 @@ function note(s,err=false){const n=$("#note");n.textContent=s;n.title=s;n.classL
 const appPrompt = $("#app-prompt");
 const promptInput = $("#app-prompt-input"), promptCopy = $("#app-prompt-copy");
 const promptCancel = $("#app-prompt-cancel"), promptAction = $("#app-prompt-action");
+const promptOption = $("#app-prompt-option"), promptCheck = $("#app-prompt-check");
 let finishPrompt = null;
 let promptReturnFocus = null;
 appPrompt.addEventListener("close", () => {
   if (!finishPrompt) return;
   const accept = appPrompt.returnValue === "accept";
-  const answer = accept ? (appPrompt.dataset.mode === "input" ? promptInput.value : true) : null;
+  let answer = null;
+  if (accept) {
+    answer = appPrompt.dataset.mode === "input" ? promptInput.value : true;
+    if (!promptOption.hidden) answer = { checked: promptCheck.checked };
+  }
+  promptOption.hidden = true;
+  promptCheck.checked = false;
   const finish = finishPrompt;
   const oldFocus = promptReturnFocus;
   finishPrompt = promptReturnFocus = null;
@@ -73,7 +83,7 @@ promptInput.addEventListener("keydown", event => {
     appPrompt.close("accept");
   }
 });
-function showAppPrompt({title, description="", accept="确定", danger=false, field, initial="", publicKey}) {
+function showAppPrompt({title, description="", accept="确定", danger=false, field, initial="", publicKey, checkbox=""}) {
   // Do not stack multiple pending decisions or reuse text from another action.
   if (finishPrompt) return Promise.resolve(null);
   const display = typeof publicKey === "string";
@@ -88,6 +98,9 @@ function showAppPrompt({title, description="", accept="确定", danger=false, fi
   promptCopy.value = display ? publicKey : "";
   promptCancel.hidden = display;
   promptAction.textContent = accept;
+  promptOption.hidden = !checkbox;
+  promptCheck.checked = false;
+  $("#app-prompt-check-label").textContent = checkbox;
   appPrompt.dataset.mode = input ? "input" : display ? "copy" : "confirm";
   appPrompt.dataset.tone = danger ? "danger" : "normal";
   appPrompt.returnValue = "cancel";
@@ -114,6 +127,361 @@ async function request(path, opts={}){
   return r;
 }
 async function api(path,opts){return (await request(path,opts)).json();}
+const { renderFiles, listFiles, transfers, canGoUp, hideFileMenu, fileMenuShortcut, size } =
+  createRemoteFiles({
+    current: () => active,
+    els,
+    api,
+    request,
+    sessionHeaders,
+    hasFileTools,
+    showAppPrompt,
+    hideMenu,
+    copyText,
+    note,
+    node,
+    btn,
+  });
+drawIcons();
+let shells = [];
+const terminalCopy=createTerminalCopy({copyText,current:()=>active,note});
+const sshPrompt=createSshPrompt({api,note,copyText,restart(s,response){
+  if(s.destroyed||closing){
+    api("/api/session/"+response.id+"/close",{data:{}}).catch(()=>{});
+    return;
+  }
+  Object.assign(s,{id:response.id,cursor:0,closed:false,failed:false,declined:false,problem:null,question:null,handled:null,auth:false});
+  s.encoding=response.encoding||"utf-8";
+  s.decoder=s.encoding==="utf-8"?null:new TextDecoder(s.encoding);
+  s.term.writeln("\r\n[已备份旧记录并更新指纹，正在重新连接…]");
+  addLog(s,"主机重新配对，正在重连");
+  refreshWorkspace();
+  poll(s);
+}});
+const palette = createPalette();
+const finder = createSearch();
+const safePaste = createPasteGuard(() => active, note);
+const panes = createPanes({
+  activate: (s, focus) => {
+    if (active !== s) select(s, focus);
+  },
+  fit,
+  close: requestClose,
+  choose: () => showPalette(true),
+});
+let uiWrites = Promise.resolve();
+async function saveWorkspace() {
+  const plan = snapshot(tabs, panes.layout, active);
+  if (!plan) {
+    note("请先打开已保存的 SSH 连接或本地终端。", true);
+    return;
+  }
+  const excluded = tabs.length - plan.tabs.length;
+  if (
+    !(await showAppPrompt({
+      title: ui.workspace ? "覆盖已保存的工作区？" : "保存当前工作区？",
+      description:
+        "保存 " +
+        plan.tabs.length +
+        " 个标签及分屏布局。" +
+        (excluded ? "已跳过 " + excluded + " 个临时、任务或已结束的标签。" : "") +
+        "不保存终端内容、草稿或密码。下次启动后可手动恢复。",
+      accept: "保存",
+    }))
+  )
+    return;
+  try {
+    await saveUi({ workspace: plan });
+    note("已保存工作区，可从启动页恢复。");
+  } catch (e) {
+    note(e.message, true);
+  }
+}
+async function restoreWorkspace() {
+  const plan = ui.workspace;
+  if (!plan || tabs.length) return;
+  const items = resolveSnapshot(plan, profiles, shells, prefs);
+  const available = items.filter(Boolean);
+  if (!available.length) {
+    note("已保存的连接不可用或需要单独输入密码。", true);
+    return;
+  }
+  const skipped = items.length - available.length;
+  const description =
+    available.map((s) => s.label).join("\n") +
+    (skipped ? "\n已跳过 " + skipped + " 个不可用或需手动输入密码的标签。" : "");
+  if (
+    !(await showAppPrompt({
+      title: "打开工作区的 " + available.length + " 个终端？",
+      description,
+      accept: "打开并连接",
+    }))
+  )
+    return;
+  if (tabs.length) return;
+  try {
+    await saveUi({ layout: plan.layout });
+  } catch (e) {
+    note(e.message, true);
+    return;
+  }
+  if (tabs.length) return;
+  const restored = items.map((entry) => {
+    if (!entry) return null;
+    const n = tabs.length;
+    if (entry.shell) openLocal(entry.shell);
+    else openConnection(entry.profile);
+    return tabs[n];
+  });
+  panes.resize(plan.split);
+  panes.layout.visible = plan.visible.map((i) => restored[i]).filter(Boolean);
+  select(restored[plan.active] || panes.layout.visible[0] || tabs[0] || null);
+}
+$("#workspace-save").onclick = saveWorkspace;
+$("#workspace-restore").onclick = restoreWorkspace;
+function openLocal(shell) {
+  if (!shell) return;
+  openTab(
+    { name: shell.label },
+    {},
+    {
+      kind: "local",
+      local: shell,
+      request: (rows, cols) => api("/api/local", { data: { shell: shell.key, rows, cols } }),
+    },
+  );
+}
+function renderShells(items) {
+  shells = items;
+  const list = $("#local-shells");
+  list.replaceChildren();
+  list.parentElement.hidden = !shells.length;
+  for (const shell of shells) {
+    const b = btn(shell.label, () => openLocal(shell));
+    b.prepend(node("span", "›_", "command-symbol"));
+    list.append(b);
+  }
+  $("#launch-local").disabled = !shells.length;
+  $("#launch-local").title = shells[0]?.label || "当前系统没有可用的本地 Shell";
+}
+function canReopen(s) {
+  return !!s && (!!s.local || (!s.kind && !!s.saved && profiles.some((p) => p.name === s.saved)));
+}
+function reopen(s) {
+  if (!canReopen(s)) return;
+  const p = profiles.find((p) => p.name === s.saved);
+  if (s.closed) close(s);
+  if (s.local) openLocal(s.local);
+  else openConnection(p);
+}
+function changeLayout(layout) {
+  saveUi({ layout }).catch((e) => note(e.message, true));
+}
+function toggleFocus() {
+  const on = document.body.classList.toggle("focus-mode");
+  $("#focus-mode").setAttribute("aria-pressed", on);
+  $("#focus-mode").title = (on ? "退出专注" : "专注模式") + " (Ctrl+Shift+M)";
+  requestAnimationFrame(() => active?.term.focus());
+}
+function showPalette(launch = false) {
+  const items = [];
+  const action = (group, label, run, hint = "") => items.push({ group, label, run, hint });
+  if (!launch)
+    for (const s of tabs) {
+      action("标签", s.nickname || s.name, () => select(s), s.local ? "本地" : s.closed ? "已结束" : s.name);
+    }
+  for (const shell of shells) action("本地", shell.label, () => openLocal(shell), shell.key);
+  action("会话", "新建 SSH 连接", () => openProfile());
+  action("会话", "密码直连", () => openPassword());
+  for (const p of profiles)
+    action(
+      "连接",
+      p.name,
+      () => openConnection(p),
+      [prefs(p.name).group, p.user + "@" + p.host + ":" + p.port].join(" "),
+    );
+  if (!launch) {
+    for (const b of document.querySelectorAll("#layouts button"))
+      action("布局", b.title, () => changeLayout(b.dataset.layout));
+    if (tabs.length) action("布局", "保存工作区", saveWorkspace);
+    else if (ui.workspace) action("布局", "恢复工作区", restoreWorkspace);
+    if (ui.workspace)
+      action("布局", "清除已保存的工作区", async () => {
+        if (
+          await showAppPrompt({
+            title: "清除已保存的工作区？",
+            description: "已保存的连接和当前标签都会保留。",
+            danger: true,
+            accept: "清除",
+          })
+        ) {
+          try {
+            await saveUi({ workspace: null });
+            refreshWorkspace();
+          } catch (e) {
+            note(e.message, true);
+          }
+        }
+      });
+    action("布局", "切换专注模式", toggleFocus, "Ctrl Shift M");
+    if (active) action("终端", "查找终端内容", () => finder.open(active), "Ctrl Shift F");
+    if (canReopen(active)) action("终端", active.closed ? "重新连接" : "复制当前会话", () => reopen(active));
+    for (const id of [
+      "quick",
+      "history-open",
+      "key-debug",
+      "forward",
+      "keys-open",
+      "settings-open",
+      "term-clear",
+      "term-copy",
+      "term-disconnect",
+    ]) {
+      const b = $("#" + id);
+      if (!b.disabled) action("操作", b.textContent || b.title, () => b.click());
+    }
+    action("操作", "切换深浅主题", () => $("#theme-toggle").click());
+    for (const b of document.querySelectorAll("[data-panel]"))
+      action("面板", b.textContent.trim(), () => {
+        if (document.body.classList.contains("focus-mode")) toggleFocus();
+        b.click();
+      });
+  }
+  palette(items);
+}
+$("#palette-open").onclick = $("#launcher-switch").onclick = () => showPalette();
+$("#new-tab").onclick = () => showPalette(true);
+$("#launch-local").onclick = () => openLocal(shells[0]);
+$("#term-search").onclick = () => finder.open(active);
+$("#term-reopen").onclick = () => reopen(active);
+$("#focus-mode").onclick = toggleFocus;
+for (const button of document.querySelectorAll("#layouts button")) {
+  button.onclick = () => changeLayout(button.dataset.layout);
+}
+els.tabs.addEventListener(
+  "wheel",
+  (event) => {
+    if (
+      event.ctrlKey ||
+      event.shiftKey ||
+      !event.deltaY ||
+      event.deltaX ||
+      els.tabs.scrollWidth <= els.tabs.clientWidth
+    )
+      return;
+    event.preventDefault();
+    els.tabs.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 24 : 1);
+  },
+  { passive: false },
+);
+const tabMenu = $("#tab-menu");
+function hideTabMenu() {
+  tabMenu.hidden = true;
+  tabMenu.replaceChildren();
+}
+function showTabMenu(s, x, y) {
+  hideTabMenu();
+  hideMenu();
+  hideFileMenu();
+  function option(text, run, disabled = false) {
+    const button = btn(text, () => {
+      hideTabMenu();
+      run();
+    });
+    button.role = "menuitem";
+    button.disabled = disabled;
+    tabMenu.append(button);
+  }
+  option(s.closed ? "重新连接" : "复制会话", () => reopen(s), !canReopen(s));
+  option("重命名标签", async () => {
+    const label = await showAppPrompt({
+      title: "重命名标签",
+      field: "仅修改当前标签名称",
+      initial: s.nickname || s.name,
+    });
+    if (label === null || s.destroyed) return;
+    s.nickname = label.trim().slice(0, 48);
+    refreshWorkspace();
+  });
+  option("关闭当前标签", () => requestClose(s));
+  const right = tabs.slice(tabs.indexOf(s) + 1);
+  const others = tabs.filter((t) => t !== s);
+  for (const [text, group] of [
+    ["关闭右侧标签", right],
+    ["关闭其他标签", others],
+  ])
+    option(
+      text,
+      async () => {
+        if (
+          await showAppPrompt({
+            title: text + "？",
+            description: "将关闭 " + group.length + " 个标签，相关终端和隧道将断开。",
+            danger: true,
+            accept: "关闭",
+          })
+        ) {
+          for (const t of group) close(t);
+        }
+      },
+      !group.length,
+    );
+  tabMenu.hidden = false;
+  tabMenu.style.left = Math.max(4, Math.min(x, innerWidth - tabMenu.offsetWidth - 6)) + "px";
+  tabMenu.style.top = Math.max(4, Math.min(y, innerHeight - tabMenu.offsetHeight - 6)) + "px";
+  tabMenu.querySelector("button:enabled")?.focus();
+}
+document.addEventListener("pointerdown", (e) => {
+  if (!tabMenu.contains(e.target)) hideTabMenu();
+});
+window.addEventListener("resize", hideTabMenu);
+document.addEventListener(
+  "keydown",
+  (e) => {
+    if (e.isComposing || e.keyCode === 229 || document.querySelector("dialog[open]")) return;
+    if (!tabMenu.hidden) {
+      if (e.key === "Escape") {
+        hideTabMenu();
+        active?.term.focus();
+        e.preventDefault();
+        return;
+      }
+      if (["ArrowDown", "ArrowUp"].includes(e.key)) {
+        const items = [...tabMenu.querySelectorAll("button:enabled")];
+        items[
+          (items.indexOf(document.activeElement) + (e.key === "ArrowDown" ? 1 : -1) + items.length) %
+            items.length
+        ]?.focus();
+        e.preventDefault();
+        return;
+      }
+    }
+    if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey) return;
+    const action = {
+      KeyP: () => showPalette(),
+      KeyM: toggleFocus,
+      KeyF: () => finder.open(active),
+      KeyD: () => changeLayout(ui.layout === "columns" ? "single" : "columns"),
+      KeyN: () => openLocal(shells[0]),
+      PageUp: () => cycle(-1),
+      PageDown: () => cycle(1),
+    }[e.code];
+    if (!action) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) {
+      hideTabMenu();
+      hideMenu();
+      hideFileMenu();
+      action();
+    }
+  },
+  true,
+);
+function cycle(delta) {
+  if (tabs.length) select(tabs[(tabs.indexOf(active) + delta + tabs.length) % tabs.length]);
+}
+
 function profileOf(s){return profiles.find(x=>x.name===s?.saved)||s?.profile;}
 function hasShell(s){return !!s&&!s.kind&&!s.closed&&!!s.id&&s.auth;}
 function hasFileTools(s){return hasShell(s)&&!s.destroyed;}
@@ -172,7 +540,7 @@ function showProfiles(){
 function selectProfile(n){selected.has(n)?selected.delete(n):selected.add(n);showProfiles();}
 async function reloadProfiles(){
   const [p,d]=await Promise.all([api("/api/profiles"),api("/api/prefs")]);
-  profiles=p;ui=d.ui;meta=d.sessions;passwordVault=!!d.password_vault;applyUi();refreshWorkspace();
+  profiles=p;ui={...ui,...d.ui};renderShells(d.shells||[]);meta=d.sessions;passwordVault=!!d.password_vault;applyUi();refreshWorkspace();
 }
 function openConnection(p,forceTerminal=false){
   if(!forceTerminal && !p.jump && prefs(p.name).auth==="password"){
@@ -233,7 +601,7 @@ function profileAuthentication() {
   $("#profile-password-state").textContent=usesJump
     ?"走 SSH 跳板时请在终端输入密码，或改用密钥。"
     :saved?"已加密保存，留空保留；改主机或代理后需重填。"
-    :passwordVault?"点保存后自动加密保存。首次连接请先核对主机指纹。":"此平台不保存密码；点「保存并连接」仅使用一次。";
+    :passwordVault?"点保存后自动加密保存。首次连接时会弹出指纹确认窗口。":"此平台不保存密码；点「保存并连接」仅使用一次。";
 }
 function profileAdvancedSummary(){
   const f=profileForm.elements;
@@ -366,54 +734,83 @@ function tunnelState(s){
 }
 function showTabs(){
   els.tabs.replaceChildren();
-  if(!tabs.length){els.tabs.append(node("span","终端标签将在此显示","empty-tabs"));return;}
+  if(!tabs.length){els.tabs.append(node("span","终端","empty-tabs"));return;}
   for(const s of tabs){
     const holder=node("div",undefined,"tab"+(s===active?" active":""));
-    const o=btn((s.kind?"⇆ ":"›_ ")+s.name+(s.tunnel?" · "+tunnelState(s):s.closed?" · 已断开":""),()=>select(s),"tab-open");
-    o.role="tab";o.setAttribute("aria-selected",String(s===active));o.title=s.tunnel?s.tunnel.description:s.name;
+    const o=btn((s.kind&&!s.local?"⇆ ":"")+(s.nickname||s.name)+(s.tunnel?" · "+tunnelState(s):s.closed?" · 已断开":""),()=>select(s),"tab-open");
+    o.role="tab";o.setAttribute("aria-selected",String(s===active));o.title=s.tunnel?s.tunnel.description:s.name+(s.local?" · 本地":"");
     const c=btn("×",()=>requestClose(s),"tab-close");c.title="关闭 "+s.name;
+    o.prepend(node("i",undefined,"state-dot "+(s.closed?"":s.auth||s.local?"live":"wait")));
+    holder.classList.toggle("visible-pane",panes.layout.visible.includes(s));
+    holder.oncontextmenu=e=>{e.preventDefault();showTabMenu(s,e.clientX,e.clientY);};
+    o.onkeydown=e=>{
+      if(fileMenuShortcut(e)){e.preventDefault();const box=holder.getBoundingClientRect();showTabMenu(s,box.left,box.bottom);}
+    };
+    holder.onauxclick=e=>{if(e.button===1)requestClose(s);};
     holder.append(o,c);els.tabs.append(holder);
   }
 }
 function refreshWorkspace(){
+  panes.paint(ui.layout,tabs,active);
   showProfiles();showTabs();
   const p=profileOf(active);
   els.welcome.hidden=!!active;
-  for(const s of tabs)s.element.hidden=active!==s;
-  els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="verify"?"核对指纹 · "+active.name:active.kind==="key-debug"?"密钥诊断 · "+active.name:active.tunnel?active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
+  $("#workspace-save").disabled=!active;
+  $("#workspace-restore").hidden=!ui.workspace;
+  if(ui.workspace)$("#workspace-restore").textContent="恢复工作区  ·  "+ui.workspace.tabs.length+" 个标签";
+  $(".work").classList.toggle("idle",!active);
+  els.scope.replaceChildren(node("b",active?(active.kind==="keygen"?"生成密钥 · "+active.name:active.kind==="key-debug"?"密钥诊断 · "+active.name:active.tunnel?active.name:active.kind?"端口转发 · "+active.name:active.name):"未连接"),
     node("span",active?.tunnel?active.tunnel.description:p?.host?p.user+"@"+p.host+":"+p.port:(active?.kind==="keygen"?"本机 OpenSSH":"选择一台服务器开始")));
+  if(active?.local)els.scope.replaceChildren(node("b",active.name),node("span","本机"));
+  $("#term-search").disabled=!active;
+  $("#term-reopen").disabled=!canReopen(active);
+  $("#term-reopen").title=active?.closed?"重新连接":"复制会话";
   $("#quick").disabled=!hasShell(active);
   $("#quick").title=hasShell(active)?"单击即发送至当前终端":active&&!active.kind&&!active.closed?"正在等待 SSH 认证，认证成功后自动启用":"请先连接 SSH 终端";
   $("#term-clear").disabled=!active;
-  $("#term-copy").disabled=!active?.term.hasSelection();
+  terminalCopy.sync();
   $("#term-disconnect").disabled=!active||active.closed;
-  $("#status-meta").textContent=active?.tunnel ? tunnelState(active) : active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?(active.failed?"连接失败":"已断开"):"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "未连接";
+  $("#status-meta").textContent=active?.local?(active.closed?"本地终端已结束":"本地终端"):active?.tunnel ? tunnelState(active) : active&&!active.kind ? (active.auth&&!active.closed?"已连接":active.closed?(active.failed?"连接失败":"已断开"):"连接中")+" · "+(active.encoding||"UTF-8").toUpperCase() : "未连接";
   $("#history-open").disabled=!active||!!active.kind;
   $("#forward").disabled=profiles.length===0;
-  $("#key-debug").disabled=!active?.saved || active.kind==="keygen" || active.kind==="verify";
-  for(const id of ["path","refresh","upload","mkdir"])$("#"+id).disabled=!hasFileTools(active);
+  $("#key-debug").disabled=!active?.saved || active.kind==="keygen";
+  for(const id of ["path","refresh","upload","mkdir","file-filter"])$("#"+id).disabled=!hasFileTools(active);
   $("#up").disabled=!canGoUp(active);
-  for(const id of ["command-line","command-save","command-send"])$("#"+id).disabled=!hasShell(active);
+  $("#command-save").disabled=!hasShell(active);
+  const localReady=active?.local && !!active.id && !active.closed;
+  for(const id of ["command-line","command-send"])$("#"+id).disabled=!hasShell(active)&&!localReady;
+  $("#command-line").placeholder=active?.local?"输入本地命令，仅发送到当前终端":"确认已进入远端 Shell 后输入命令";
 }
-function select(s){
+function select(s,focus=true){
+  terminalCopy.hide();
   hideFileMenu();
-  if(active)active.draft=$("#command-line").value;
+  if(s!==active)finder.hide();
+  $("#file-filter").value=s?.filter||"";
+  if(active){
+    active.draft=$("#command-line").value;
+    if(panel==="overview")active.collapsed=$("#panel-body").hidden;
+    active.recordHistory=$("#command-save").checked;
+  }
   active=s;
   $("#command-line").value=s?.draft||"";
+  $("#command-save").checked=!!s?.recordHistory;
+  const compact=innerHeight<650 && ["grid","rows"].includes(ui.layout);
+  setCollapsed(panel==="overview" && (s?.collapsed??(!!s?.local || compact)));
   refreshWorkspace();
+  els.tabs.querySelector(".active")?.scrollIntoView({block:"nearest",inline:"nearest"});
   if(panel==="log")renderLog();
   if(s){
     els.path.value=s.path;
     renderFiles(hasFileTools(s)?s.files:null);renderStats(hasFileTools(s)?s.stats:null);
     syncServerPanels(s);
-    requestAnimationFrame(()=>{if(active===s)fit(s,true);});
-  }else{renderFiles(null);renderStats(null);}
+    requestAnimationFrame(()=>{if(active===s)fit(s,focus);});
+  }else{els.path.value=".";renderFiles(null);renderStats(null);}
 }
 function fit(s,focus=false){
-  if(s!==active)return;
+  if(!s||s.destroyed||s.element.hidden)return;
   try{
     s.fit.fit();
-    if(focus)s.term.focus();
+    if(focus && active===s && !document.querySelector("dialog[open]") && $("#find-bar").hidden)s.term.focus();
     if(s.id&&!s.closed){
       const size=s.term.rows+":"+s.term.cols;
       if(size!==s.lastSize){
@@ -437,45 +834,51 @@ function queueInput(s,text){
 async function openTab(p,forward={},custom=null){
   if(tabs.length>=16){note("最多打开 16 个标签。",true);return;}
   const term=new Terminal({fontFamily:"'Cascadia Mono', Consolas, monospace",fontSize:ui.font,lineHeight:1.14,
-    cursorBlink:ui.blink,scrollback:ui.scrollback,allowProposedApi:false,theme:palettes[ui.theme]});
+    cursorBlink:ui.blink,scrollback:ui.scrollback,allowProposedApi:true,theme:palettes[ui.theme]});
   const addon=new FitAddon.FitAddon();term.loadAddon(addon);
-  const element=node("div",undefined,"term");els.stage.append(element);term.open(element);
-  const s={name:forward.tunnel?p.name+" · "+tunnelLabels[forward.kind]:p.name,tunnel:forward.tunnel||null,profile:p,saved:custom?null:p.name,element,term,fit:addon,path:".",files:null,stats:null,id:null,cursor:0,closed:false,destroyed:false,kind:forward.kind||custom?.kind||"",send:Promise.resolve(),ephemeralHistory:[],draft:"",auth:false,failed:false,encoding:"utf-8",decoder:null};
-  tabs.push(s);select(s);fit(s);
+  const element=node("div",undefined,"term");
+  const s={local:custom?.local, name:forward.tunnel?p.name+" · "+tunnelLabels[forward.kind]:p.name,tunnel:forward.tunnel||null,profile:p,saved:custom?null:p.name,element,term,fit:addon,path:".",files:null,stats:null,id:null,cursor:0,closed:false,destroyed:false,kind:forward.kind||custom?.kind||"",send:Promise.resolve(),ephemeralHistory:[],draft:"",auth:false,failed:false,encoding:"utf-8",decoder:null};
+  tabs.push(s);panes.mount(s);select(s);fit(s);
+  element.addEventListener("paste",e=>{
+    e.stopImmediatePropagation();e.preventDefault();
+    safePaste(s,e.clipboardData?.getData("text/plain")||"");
+  },true);
   term.onData(text=>queueInput(s,text));
-  term.onSelectionChange(()=>{if(s===active)$("#term-copy").disabled=!term.hasSelection();});
+  terminalCopy.bind(s);
   term.attachCustomKeyEventHandler(e=>{
     if(e.type!=="keydown")return true;
-    if(e.ctrlKey&&e.shiftKey&&e.code==="KeyC"){const x=term.getSelection();if(x)navigator.clipboard.writeText(x).catch(()=>note("剪贴板不可用，请用右键复制。",true));return false;}
-    if(e.ctrlKey&&e.shiftKey&&e.code==="KeyV"){navigator.clipboard.readText().then(t=>term.paste(t)).catch(()=>note("请用系统粘贴快捷键。",true));return false;}
+    if(e.ctrlKey&&e.shiftKey&&e.code==="KeyV"){e.preventDefault();navigator.clipboard.readText().then(t=>safePaste(s,t)).catch(()=>note("请用系统粘贴快捷键。",true));return false;}
     return true;
   });
   try{
     const x=await (custom?custom.request(term.rows,term.cols):api("/api/open",{data:{name:p.name,rows:term.rows,cols:term.cols,kind:forward.kind||"",spec:forward.spec||""}}));
     s.id=x.id;if(custom)s.saved=x.saved||null;if(x.label)s.name=x.label;
     s.encoding=x.encoding||"utf-8";s.decoder=s.encoding==="utf-8"?null:new TextDecoder(s.encoding);
-    addLog(s,s.kind?"任务已启动":"SSH 连接开始");
+    addLog(s,s.local?"本地终端已启动":s.kind?"任务已启动":"SSH 连接开始");
     refreshWorkspace();
     if(s.destroyed){await api("/api/session/"+s.id+"/close",{data:{}});return;}
-    note(s.kind==="keygen"?"请在本地终端为新密钥设置口令。":s.kind==="verify"?"请对照可信的服务器指纹后再确认。":s.kind==="key-debug"?"日志会显示客户端尝试的密钥。分享报错时请遮住主机、用户和文件路径。":s.tunnel?"正在建立隧道。若提示密码或服务器指纹，请在终端处理。":s.kind?"转发进程已启动。":"SSH 进程已启动；认证状态以终端输出为准。");
-    if(!s.kind)term.writeln(custom?"LiteSSH · 密码仅用于这次验证；未受信任的主机请先核对指纹。":"LiteSSH · 正在发起 SSH 连接");
+    if(s===active)note(s.local?"已打开本地终端 "+s.name:s.kind==="keygen"?"请在本地终端为新密钥设置口令。":s.kind==="key-debug"?"日志会显示客户端尝试的密钥。分享报错时请遮住主机、用户和文件路径。":s.tunnel?"正在建立隧道…":s.kind?"转发进程已启动。":"SSH 进程已启动；认证状态以终端输出为准。");
+    if(!s.kind)term.writeln("LiteSSH · 正在发起 SSH 连接");
     else if(s.kind==="keygen")term.writeln("LiteSSH · 本地 ssh-keygen（不是远端服务器）。");
-    else if(s.kind==="verify")term.writeln("请通过可信来源核对指纹，匹配再输入 yes。只检查指纹，不会进行密码登录；之后出现 Permission denied 是正常的。");
     else if(s.kind==="key-debug")term.writeln("LiteSSH · 仅测试公钥认证，不尝试账号密码。");
     else if(s.tunnel){
       term.writeln("LiteSSH · "+s.tunnel.description);
       term.writeln("关闭此标签会停止隧道。");
     }
-    fit(s,active===s);poll(s);
+    fit(s,false);poll(s);
   }catch(e){s.closed=true;s.failed=true;if(!s.destroyed){term.writeln("无法启动: "+e.message);addLog(s,"无法启动会话",true);refreshWorkspace();note(e.message,true);}}
 }
 async function poll(s){
   if(s.destroyed||s.closed||closing)return;
+  const sid=s.id;
+  if(s.repairing)return setTimeout(()=>{if(s.id===sid)poll(s);},100);
   try{
-    const r=await request("/api/session/"+s.id+"/out?from="+s.cursor);
-    s.cursor=Number(r.headers.get("X-Lite-Next"))||s.cursor;
+    const r=await request("/api/session/"+sid+"/out?from="+s.cursor);
     const bytes=new Uint8Array(await r.arrayBuffer());
-    if(s.destroyed)return;
+    if(s.destroyed||s.id!==sid)return;
+    if(s.repairing)return setTimeout(()=>{if(s.id===sid)poll(s);},100);
+    s.cursor=Number(r.headers.get("X-Lite-Next"))||s.cursor;
+    sshPrompt(s,r.headers.get("X-Lite-Question"));
     if(bytes.length)s.term.write(s.decoder?s.decoder.decode(bytes,{stream:true}):bytes);
     if(!s.auth&&r.headers.get("X-Lite-Authenticated")==="true"){
       s.auth=true;s.failed=false;addLog(s,s.tunnel?"隧道监听已就绪":"SSH 认证成功");
@@ -487,17 +890,19 @@ async function poll(s){
       if(r.headers.get("X-Lite-Closed")!=="true")syncServerPanels(s);
     }
     const problem=r.headers.get("X-Lite-Problem");
-    if(problem && problem!==s.problem){
-      s.problem=problem;s.failed=true;
-      const desc={auth:"SSH 认证失败",hostkey:"主机指纹验证失败",refused:"连接被拒绝",timeout:"连接超时",dns:"无法解析主机",agent:"尝试了过多的身份", "key-permission":"本机私钥权限不符合要求","forward-bind":"无法绑定监听端口，可能已被占用","forward-remote":"服务器没有接受远程转发"}[problem]||"连接失败";
+    if(problem && problem!==s.problem && !s.declined){
+      s.problem=problem;s.failed=problem!=="unsaved";
+      const desc={auth:"SSH 认证失败",hostkey:"主机指纹验证失败",changed:"主机指纹已变化。未重新配对，请核实主机和 known_hosts 记录。",revoked:"主机密钥已撤销，禁止重新配对。请联系管理员。",unsaved:"主机密钥未能写入 known_hosts，请检查文件权限。",refused:"连接被拒绝",timeout:"连接超时",dns:"无法解析主机",agent:"尝试了过多的身份", "key-permission":"本机私钥权限不符合要求","forward-bind":"无法绑定监听端口，可能已被占用","forward-remote":"服务器没有接受远程转发"}[problem]||"连接失败";
       addLog(s,desc,true);
-      if(s.tunnel){s.term.writeln("\r\n["+desc+"]");note(desc,true);}
+      if(s.tunnel||["changed","revoked","unsaved","hostkey"].includes(problem)){s.term.writeln("\r\n["+desc+"]");note(desc,true);}
       else note(desc+"；可用「密钥诊断」查看详细输出",true);
       refreshWorkspace();
     }
     if(r.headers.get("X-Lite-Closed")==="true"){
-      s.closed=true;
-      if(s.tunnel){
+      s.closed=true;sshPrompt(s,null);transfers.detach(s);
+      if(s.local){
+        addLog(s,"本地终端已结束");s.term.writeln("\r\n[本地终端已结束]");
+      }else if(s.tunnel){
         s.failed=!s.auth||s.failed;
         const msg=s.failed?"隧道启动失败":"隧道已停止";
         addLog(s,msg,s.failed);s.term.writeln("\r\n["+msg+"]");
@@ -511,205 +916,47 @@ async function poll(s){
       if(s===active){renderFiles(null);renderStats(null);}
       return;
     }
-    setTimeout(()=>poll(s),s===active?48:260);
+    setTimeout(()=>{if(s.id===sid)poll(s);},s.element.hidden?260:48);
   }catch(e){
-    if(!s.destroyed&&!closing){s.closed=true;s.failed=true;addLog(s,"终端通道断开",true);s.term.writeln("\r\n["+e.message+"]");refreshWorkspace();if(s===active){renderFiles(null);renderStats(null);note(e.message,true);}}
+    if(sid!==s.id)return;
+    if(s.repairing)return setTimeout(()=>{if(s.id===sid)poll(s);},100);
+    if(!s.destroyed&&!closing){s.closed=true;s.failed=true;sshPrompt(s,null);transfers.detach(s);addLog(s,"终端通道断开",true);s.term.writeln("\r\n["+e.message+"]");refreshWorkspace();if(s===active){renderFiles(null);renderStats(null);note(e.message,true);}}
   }
 }
-async function requestClose(s){
-  if(!s.closed&&!await showAppPrompt({title:"断开并关闭标签？",description:"将关闭「"+s.name+"」并结束此会话。",accept:"断开",danger:true}))return;
+async function requestClose(s) {
+  if (s.destroyed) return;
+  if (!s.closed && ui.confirm_tab_close !== false) {
+    const choice = await showAppPrompt({
+      title: "断开并关闭标签？",
+      description: "将关闭「" + (s.nickname || s.name) + "」并结束此会话。",
+      accept: "断开并关闭",
+      danger: true,
+      checkbox: "不再提示",
+    });
+    if (!choice || s.destroyed) return;
+    if (choice.checked) {
+      try {
+        await saveUi({ confirm_tab_close: false });
+        note("已关闭单个标签的确认提示，可在设置中恢复。");
+      } catch {
+        note("未能保存偏好，下次关闭标签时仍会提示。", true);
+      }
+    }
+  }
   close(s);
 }
 function close(s){
+  hideTabMenu();terminalCopy.hide();sshPrompt(s,null);
   const ix=tabs.indexOf(s);
   if(ix<0)return;
   tabs.splice(ix,1);s.destroyed=true;if(!s.closed)addLog(s,"已手动断开");
   if(s.id)api("/api/session/"+s.id+"/close",{data:{}}).catch(e=>note(e.message,true));
+  if(active===s)finder.hide();
+  transfers.detach(s);
+  const next=panes.unmount(s);
   s.term.dispose();s.element.remove();
-  if(active===s)select(tabs[Math.min(ix,tabs.length-1)]||null);else showTabs();
+  if(active===s)select(next||tabs[Math.min(ix,tabs.length-1)]||null);else refreshWorkspace();
 }
-let resizeTimer;
-new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(active)fit(active);},75);}).observe(els.stage);
-function join(dir,name){return (dir==="/"?"":dir.replace(/\/$/,""))+"/"+name;}
-function parent(dir){return dir.replace(/\/+$/,"").replace(/\/[^/]*$/,"")||"/";}
-function canGoUp(s){return hasFileTools(s)&&!/^\/+$/u.test(s.path);}
-function goUp(s=active){if(canGoUp(s))listFiles(s.path==="."?"..":parent(s.path),s);}
-const fileMenu=$("#file-context-menu");
-let fileMenuAnchor=null;
-function hideFileMenu(restore=false){
-  if(fileMenu.hidden)return;
-  fileMenu.hidden=true;
-  const target=fileMenuAnchor;
-  fileMenuAnchor=null;
-  fileMenu.replaceChildren();
-  if(restore&&target?.isConnected)target.focus({preventScroll:true});
-}
-function showFileMenu(event,s,entry,anchor,path){
-  if(!hasFileTools(s)||s!==active)return;
-  event.preventDefault();event.stopPropagation();
-  hideMenu();hideFileMenu();
-  fileMenuAnchor=anchor;
-  const add=(label,action,cls)=>{
-    const b=btn(label,()=>{
-      hideFileMenu(true);
-      if(hasFileTools(s))Promise.resolve().then(action).catch(e=>note(e.message,true));
-    },cls);
-    b.role="menuitem";fileMenu.append(b);
-  };
-  if(entry){
-    if(entry.dir||entry.link)add("打开",()=>listFiles(path,s));
-    if(!entry.dir)add("下载",()=>download(path,s));
-    add("重命名…",()=>rename(path,entry.name,s));
-    add("复制远程路径",()=>copyText(path));
-    add("删除…",()=>remove(path,entry.dir,s),"danger");
-  }else{
-    if(canGoUp(s))add("返回上一级",()=>goUp(s));
-    add("刷新目录",()=>listFiles(path,s));
-    add("上传文件…",()=>pickUpload(s,path));
-    add("新建目录…",()=>makeDirectory(s,path));
-  }
-  const rect=anchor.getBoundingClientRect();
-  const pointer=event.type==="contextmenu"&&(event.clientX||event.clientY);
-  const x=pointer?event.clientX:rect.left+12, y=pointer?event.clientY:rect.bottom;
-  fileMenu.hidden=false;
-  fileMenu.style.left=Math.max(5,Math.min(x,innerWidth-fileMenu.offsetWidth-6))+"px";
-  fileMenu.style.top=Math.max(5,Math.min(y,innerHeight-fileMenu.offsetHeight-6))+"px";
-  fileMenu.firstElementChild?.focus({preventScroll:true});
-}
-function fileMenuShortcut(e){return e.key==="ContextMenu"||(e.shiftKey&&e.key==="F10");}
-document.addEventListener("pointerdown",e=>{if(!fileMenu.hidden&&!fileMenu.contains(e.target))hideFileMenu();});
-fileMenu.addEventListener("keydown",e=>{
-  const items=Array.from(fileMenu.children), i=items.indexOf(document.activeElement);
-  if(e.key==="Escape"||e.key==="Tab"){e.preventDefault();hideFileMenu(true);return;}
-  const next={ArrowDown:(i+1)%items.length,ArrowUp:(i-1+items.length)%items.length,Home:0,End:items.length-1}[e.key];
-  if(next!==undefined){e.preventDefault();items[next]?.focus();}
-});
-window.addEventListener("resize",()=>hideFileMenu());
-els.files.addEventListener("scroll",()=>hideFileMenu(),{passive:true});
-els.files.addEventListener("contextmenu",e=>showFileMenu(e,active,null,els.files,active?.path));
-els.files.addEventListener("keydown",e=>{if(fileMenuShortcut(e))showFileMenu(e,active,null,els.files,active?.path);});
-function basename(p){return p.split("/").filter(Boolean).at(-1)||"download";}
-function size(n){if(n<1024)return n+" B";if(n<1048576)return (n/1024).toFixed(1)+" KiB";return (n/1048576).toFixed(1)+" MiB";}
-function when(t){return t?new Date(t*1000).toLocaleString("zh-CN",{hour12:false}):"—";}
-function renderFiles(x){
-  hideFileMenu();
-  els.files.replaceChildren();
-  $("#up").disabled=!canGoUp(active);
-  if(!hasFileTools(active)){els.files.append(node("p","SSH 认证成功后自动读取远程目录。","muted initial"));return;}
-  if(active.filesPending)els.files.append(node("p","正在读取远程目录…","muted initial"));
-  if(active.filesError)els.files.append(node("p",active.filesError,"errorline initial"));
-  if(!x){
-    if(!active.filesPending&&!active.filesError)els.files.append(node("p","点「刷新」读取当前目录。","muted initial"));
-    return;
-  }
-  const tbl=node("table");const head=tbl.createTHead().insertRow();
-  for(const t of ["名称","大小","修改时间","操作"])head.append(node("th",t));
-  const body=tbl.createTBody();
-  const s=active;
-  for(const f of [...x.entries].sort((a,b)=>(Number(b.dir)-Number(a.dir))||a.name.localeCompare(b.name,"zh-CN"))){
-    const name=f.name, path=join(x.path,name);
-    const row=body.insertRow();const c=row.insertCell();
-    row.tabIndex=0;
-    row.setAttribute("aria-haspopup","menu");
-    row.addEventListener("contextmenu",e=>showFileMenu(e,s,f,row,path));
-    row.addEventListener("keydown",e=>{if(fileMenuShortcut(e))showFileMenu(e,s,f,row,path);});
-    if(f.dir||f.link){
-      const b=btn((f.dir?"▰ ":"↗ ")+name,()=>listFiles(path),"file-name dir");b.title=name;c.append(b);
-    }else{c.textContent=name;c.title=name;}
-    row.insertCell().textContent=f.dir?"—":size(f.size);
-    row.insertCell().textContent=when(f.mtime);
-    const act=row.insertCell();
-    if(!f.dir)act.append(btn("下载",()=>download(path)));
-    act.append(btn("改名",()=>rename(path,name)));
-    act.append(btn("删除",()=>remove(path,f.dir)));
-  }
-  els.files.append(tbl);
-  if(!x.entries.length)els.files.append(node("p","此目录为空。","muted initial"));
-  if(x.truncated)els.files.append(node("p","目录较大：最多显示约 2,000 项。","muted initial"));
-}
-async function listFiles(p,s=active){
-  if(!hasFileTools(s))return;
-  const k=s.fileRequest=(s.fileRequest||0)+1;
-  s.filesPending=true;s.filesError=null;
-  if(s===active)renderFiles(s.files);
-  try{
-    const x=await api("/api/files/list",{headers:sessionHeaders(s),data:{name:s.saved||"",path:p||"."}});
-    if(!hasFileTools(s)||k!==s.fileRequest)return;
-    s.path=x.path;s.files=x;
-    if(s===active)els.path.value=x.path;
-  }catch(e){if(hasFileTools(s)&&k===s.fileRequest)s.filesError=e.message;}
-  finally{
-    if(k===s.fileRequest){
-      s.filesPending=false;
-      if(s===active&&hasFileTools(s))renderFiles(s.files);
-    }
-  }
-}
-async function download(path,s=active) {
-  if(!hasFileTools(s))return;
-  note("正在下载 "+basename(path)+"…");
-  try{
-    const r=await request("/api/files/download",{headers:sessionHeaders(s),data:{name:s.saved||"",path}});
-    const blob=await r.blob();
-    if(!hasFileTools(s))return;
-    const href=URL.createObjectURL(blob);const a=node("a");a.href=href;a.download=basename(path);document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),20000);
-    if(s===active)note("已交给下载管理器："+basename(path));
-  }catch(e){if(s===active)note(e.message,true);}
-}
-function safeName(s){return !!s&&!s.includes("/")&&!s.includes("\\")&&![".",".."].includes(s)&&!/[\x00-\x1f\x7f]/.test(s);}
-async function changeFile(action,data,s=active){
-  if(!hasFileTools(s))return;
-  try{await api("/api/files/"+action,{headers:sessionHeaders(s),data:{name:s.saved||"",...data}});await listFiles(s.path,s);}
-  catch(e){if(s===active)note(e.message,true);}
-}
-async function rename(path,name,s=active){
-  if(!hasFileTools(s))return;
-  const dest=await showAppPrompt({title:"重命名",description:path,field:"新名称",initial:name,accept:"重命名"});
-  if(dest===null||dest===name)return;
-  if(!safeName(dest)){note("名称无效。",true);return;}
-  changeFile("rename",{path,dest:join(parent(path),dest)},s);
-}
-async function remove(path,dir,s=active){
-  if(!hasFileTools(s))return;
-  if(await showAppPrompt({title:"删除远程"+(dir?"目录":"文件")+"？",description:path+(dir?"\n只支持删除空目录。":""),accept:"删除",danger:true}))changeFile("remove",{path,dir},s);
-}
-async function makeDirectory(s,path){
-  if(!hasFileTools(s))return;
-  const n=await showAppPrompt({title:"新建目录",description:"当前位置："+path,field:"目录名称",accept:"创建"});
-  if(n===null)return;if(!safeName(n)){note("目录名无效。",true);return;}
-  changeFile("mkdir",{path:path==="."?n:join(path,n)},s);
-}
-$("#mkdir").onclick=()=>makeDirectory(active,active?.path);
-function hex(s){return Array.from(E.encode(s),b=>b.toString(16).padStart(2,"0")).join("");}
-let uploadTarget;
-function pickUpload(s,path){if(hasFileTools(s)){uploadTarget={s,path};$("#file").click();}}
-$("#upload").onclick=()=>pickUpload(active,active?.path);
-async function uploadOne(s,f,target=s?.path){
-  if(!f||!hasFileTools(s))return;
-  if(f.size>32*1024*1024){note("单文件最大 32 MiB。",true);return;}
-  if(!safeName(f.name)){note("文件名无效。",true);return;}
-  const path=target==="."?f.name:join(target,f.name);
-  try{
-    if(active===s)note("正在上传 "+f.name+"…");
-    await api("/api/files/upload",{body:f,headers:sessionHeaders(s,{"X-Lite-Path":hex(path)})});
-    await listFiles(s.path,s);
-    if(active===s)note("上传成功："+f.name);
-  }catch(ex){if(active===s)note(ex.message,true);}
-}
-$("#file").onchange=e=>{const f=e.target.files[0],target=uploadTarget;uploadTarget=null;e.target.value="";if(target)uploadOne(target.s,f,target.path);};
-els.files.addEventListener("dragover",e=>{if(hasFileTools(active)&&active.files){e.preventDefault();e.dataTransfer.dropEffect="copy";els.files.classList.add("drag");}});
-els.files.addEventListener("dragleave",()=>els.files.classList.remove("drag"));
-els.files.addEventListener("drop",async e=>{
-  e.preventDefault();els.files.classList.remove("drag");
-  const s=active, files=e.dataTransfer.files;
-  if(!hasFileTools(s)||!s.files)return;
-  if(files.length!==1){note("请一次拖入一个文件。",true);return;}
-  // DataTransfer.files is only readable during the synchronous drop event.
-  const file=files[0],target=s.path;
-  if(await showAppPrompt({title:"上传文件？",description:file.name+" → "+s.name+":"+target,accept:"上传"}))uploadOne(s,file,target);
-});
-window.addEventListener("dragover",e=>e.preventDefault());
-window.addEventListener("drop",e=>e.preventDefault());
 function renderStats(s){
   els.stats.replaceChildren();
   const live=hasFileTools(active);
@@ -717,6 +964,7 @@ function renderStats(s){
   const loading=live&&active.metricsPending, error=live&&active.metricsError;
   if(live)$("#stats-live").textContent=loading?"采样中":error?"等待重试":"每 10 秒自动刷新";
   if(!s){
+    if(active?.local){els.stats.append(node("p","本地终端不采集远程状态。","muted initial"));return;}
     els.stats.append(node("p",loading?"正在读取并采样 CPU 占用…":error||(!hasFileTools(active)?"SSH 认证成功后自动读取状态。支持 Linux / OpenWrt。":"等待自动采样…"),"muted initial"));
     return;
   }
@@ -775,16 +1023,18 @@ async function status(s){
   }
 }
 setInterval(pumpStatus,1000);
-$("#path").addEventListener("keydown",e=>{if(e.key==="Enter")listFiles(e.target.value);});
-$("#refresh").onclick=()=>listFiles(els.path.value);
-$("#up").onclick=()=>goUp();
-$("#collapse").onclick=()=>{
+function setCollapsed(collapsed){
   hideFileMenu();
-  const p=$("#panel-body"),b=$("#collapse");p.hidden=!p.hidden;b.textContent=p.hidden?"展开":"收起";b.setAttribute("aria-expanded",String(!p.hidden));
-};
+  const p=$("#panel-body"),b=$("#collapse");
+  p.hidden=collapsed;
+  b.textContent=collapsed?"展开":"收起";
+  b.setAttribute("aria-expanded",String(!collapsed));
+}
+$("#collapse").onclick=()=>setCollapsed(!$("#panel-body").hidden);
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=()=>{
   hideFileMenu();
-  panel=b.dataset.panel;$("#server-overview").hidden=panel!=="overview";$("#log-panel").hidden=panel!=="log";
+  if($("#panel-body").hidden)$("#collapse").click();
+  panel=b.dataset.panel;$("#transfers-panel").hidden=panel!=="transfers";$("#server-overview").hidden=panel!=="overview";$("#log-panel").hidden=panel!=="log";
   if(panel==="log")renderLog();
   for(const q of document.querySelectorAll("[data-panel]"))q.classList.toggle("selected",q===b);
 };
@@ -883,15 +1133,6 @@ passForm.addEventListener("submit",e=>{
     });
   }
 });
-$("#verify-host").onclick=()=>{
-  for(const k of ["host","user","port"])if(!passForm.elements[k].reportValidity())return;
-  const user=passForm.elements.user.value.trim(), host=passForm.elements.host.value.trim(), port=+passForm.elements.port.value;
-  const name=$("#password-profile").value;
-  const p={name:name||host,user,host,port};lastDirect=p;passDialog.close();
-  openTab(p,{},{
-    kind:"verify", request:(rows,cols)=>api("/api/verify-host",{data:{name,user,host,port,password:"",rows,cols}})
-  });
-};
 const keyDialog=$("#keys-dialog"),keyError=$("#key-error");
 async function refreshKeys(){
   const list=$("#keys-list");list.replaceChildren();
@@ -961,9 +1202,10 @@ const cmd=$("#command-line"),historyDialog=$("#history-dialog");
 let selectedHistory=null,historyRows=[];
 $("#command-form").addEventListener("submit",e=>{
   e.preventDefault();const s=active,command=cmd.value.trimEnd();
-  if(!hasShell(s)||!command.trim())return;
+  if(!command.trim()||(!hasShell(s)&&!(s?.local&&s.id&&!s.closed)))return;
   if(/[\x00-\x1f\x7f]/.test(command)){note("只接受单行命令。",true);return;}
   cmd.value="";s.draft="";
+  if(s.local){queueInput(s,command+"\r");s.term.focus();return;}
   sendCommand(s,command,$("#command-save").checked,()=>{if(active===s&&!cmd.value)cmd.value=command;});
 });
 function sendCommand(s,command,save,onError){
@@ -987,8 +1229,8 @@ function showHistoryRows(){
     const row=node("div",undefined,"record-row"), text=node("div",undefined,"record-main");
     text.append(node("code",item.command),node("small",new Date(item.at*1000).toLocaleString("zh-CN")));
     row.append(text,btn("填入",()=>{
-      if(selectedHistory&&tabs.includes(selectedHistory)&&!selectedHistory.closed){select(selectedHistory);cmd.value=item.command;cmd.focus();}
       historyDialog.close();
+      if(selectedHistory&&tabs.includes(selectedHistory)&&!selectedHistory.closed){select(selectedHistory,false);cmd.value=item.command;cmd.focus();}
     }),btn("删除",async()=>{
       const s=selectedHistory;if(!s)return;
       try{
@@ -1020,7 +1262,7 @@ $("#history-clear").onclick=async()=>{
 };
 
 function confirmQuit(){
-  return showAppPrompt({title:"退出 LiteSSH？",description:"正在运行的 SSH 会话和隧道将断开。",accept:"退出并断开",danger:true});
+  return showAppPrompt({title:"退出 LiteSSH？",description:"正在运行的本地终端、SSH 会话和隧道将关闭。",accept:"退出并断开",danger:true});
 }
 $("#quit").onclick=async()=>{
   if(tabs.length&&!await confirmQuit())return;
@@ -1033,10 +1275,10 @@ window.addEventListener("pagehide",()=>{
 });
 setInterval(()=>{if(!closing)api("/api/live").catch(e=>note(e.message,true));},14000);
 const menu=$("#session-menu");
-function hideMenu(){menu.hidden=true;menuProfile=null;}
+function hideMenu(){menu.hidden=true;}
 function showMenu(p,box){
   hideFileMenu();
-  menuProfile=p;menu.replaceChildren();
+  menu.replaceChildren();
   const add=(label,fn,cls)=>{const b=btn(label,()=>{hideMenu();Promise.resolve().then(fn).catch(e=>note(e.message,true));},cls);b.role="menuitem";menu.append(b);};
   add("连接",()=>openConnection(p));
   add("打开普通终端",()=>openConnection(p,true));
@@ -1064,11 +1306,7 @@ document.addEventListener("keydown",e=>{
   }
 });
 window.addEventListener("resize",hideMenu);
-async function copyText(s){
-  if(!s)return;
-  try{await navigator.clipboard.writeText(s);note("已复制");}
-  catch{note("剪贴板权限不可用，请用 Ctrl+Shift+C。",true);}
-}
+function copyText(s){return writeClipboard(s,note);}
 async function changePrefs(names,changes){
   await api("/api/prefs/sessions",{data:{names,...changes}});
   const d=await api("/api/prefs");meta=d.sessions;showProfiles();
@@ -1105,23 +1343,28 @@ $("#batch-connect").onclick=()=>{
 $("#batch-group").onclick=()=>moveGroup([...selected]).catch(e=>note(e.message,true));
 $("#batch-star").onclick=()=>changePrefs([...selected],{favorite:true}).catch(e=>note(e.message,true));
 $("#batch-close").onclick=()=>disconnectNames([...selected]);
-$("#term-copy").onclick=()=>copyText(active?.term.getSelection());
 $("#term-clear").onclick=()=>{if(active){active.term.clear();active.term.write("\x1b[2J\x1b[H");active.term.focus();note("已清屏，未修改命令历史。");}};
 $("#term-disconnect").onclick=()=>{if(active)requestClose(active);};
 function saveUi(next){
-  return api("/api/prefs/ui",{data:next}).then(()=>{ui=next;applyUi();});
+  const write=uiWrites.then(async()=>{
+    const merged={...ui,...next};
+    await api("/api/prefs/ui",{data:merged});ui=merged;applyUi();
+  });
+  uiWrites=write.catch(()=>{});
+  return write;
 }
-$("#theme-toggle").onclick=()=>saveUi({...ui,theme:ui.theme==="dark"?"light":"dark"}).catch(e=>note(e.message,true));
+$("#theme-toggle").onclick=()=>saveUi({theme:ui.theme==="dark"?"light":"dark"}).catch(e=>note(e.message,true));
 $("#settings-open").onclick=()=>{
   const f=$("#settings-form");
   for(const k of ["theme","font","scrollback"])f.elements[k].value=ui[k];
   f.elements.blink.checked=ui.blink;
+  f.elements.confirm_tab_close.checked=ui.confirm_tab_close!==false;
   $("#settings-dialog").showModal();
 };
 $("#settings-form").addEventListener("submit",async e=>{
   if(e.submitter?.value!=="save")return;
   e.preventDefault();const f=e.target.elements;
-  try{await saveUi({theme:f.theme.value,font:+f.font.value,scrollback:+f.scrollback.value,blink:f.blink.checked});$("#settings-dialog").close();note("显示设置已保存。");}
+  try{await saveUi({theme:f.theme.value,font:+f.font.value,scrollback:+f.scrollback.value,blink:f.blink.checked,confirm_tab_close:f.confirm_tab_close.checked});$("#settings-dialog").close();note("终端设置已保存。");}
   catch(x){note(x.message,true);}
 });
 $("#log-filter").onchange=renderLog;
@@ -1188,7 +1431,7 @@ async function readUpdate(manual=false){
   if(updateLoading)return;
   updateLoading=true;
   try{showUpdate(await api("/api/update"),manual||userCheck);}
-  catch(e){
+  catch{
     if(!closing){
       const message="目前无法读取更新状态。";
       $("#update-pref-state").textContent=message;
