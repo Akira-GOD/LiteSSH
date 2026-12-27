@@ -83,14 +83,47 @@ async def check_trust(page, known_hosts, hostkey, port, logins, identity, client
     await expect(loc("#stats-list")).to_contain_text("CPU")
     await dismiss()
     attempts = len(logins)
-    wrong = asyncssh.generate_private_key("ssh-ed25519")
-    original = f"[127.0.0.1]:{port} ".encode() + wrong.export_public_key()
+    wrong = asyncssh.generate_private_key("ecdsa-sha2-nistp256")
+    prefix = f"[127.0.0.1]:{port} ".encode()
+    keep = b"# unrelated record\nother.example " + wrong.export_public_key()
+    original = keep + prefix + wrong.export_public_key()
     known_hosts.write_bytes(original)
+    await direct()
+    await expect(loc("#ssh-accept")).to_have_text("信任并重新连接")
+    await expect(loc("#ssh-previous")).to_have_text(wrong.get_fingerprint("sha256"))
+    await expect(loc("#ssh-fingerprint")).to_have_text(pin)
+    await expect(loc("#ssh-decline")).to_be_focused()
+    await loc("#ssh-decline").click()
+    await expect(loc(".tab-open")).to_contain_text("已断开")
+    assert known_hosts.read_bytes() == original and attempts == len(logins)
+    await dismiss()
+    await direct()
+    await expect(loc("#ssh-previous")).to_be_visible()
+    known_hosts.write_bytes(original + b"# another client\n")
+    await loc("#ssh-accept").click()
+    await expect(loc(".tab-open")).to_contain_text("已断开")
+    assert known_hosts.read_bytes() == original + b"# another client\n"
+    assert attempts == len(logins)
+    await dismiss()
+    known_hosts.write_bytes(original)
+    await direct()
+    await expect(loc("#ssh-previous")).to_be_visible()
+    await loc("#ssh-accept").click()
+    await expect(loc("#quick")).to_be_enabled(timeout=10000)
+    await expect(loc(".tab")).to_have_count(1)
+    assert known_hosts.read_bytes() == keep + prefix + hostkey.export_public_key()
+    assert any(f.read_bytes() == original for f in known_hosts.parent.glob("*.bak"))
+    assert attempts < len(logins)
+    await expect(loc("#file-list")).to_contain_text("sample.txt", timeout=10000)
+    await dismiss()
+    attempts = len(logins)
+    revoked = b"@revoked " + prefix + hostkey.export_public_key()
+    known_hosts.write_bytes(revoked)
     await direct()
     await expect(loc(".tab-open")).to_contain_text("已断开")
     await expect(loc("#ssh-question")).to_be_hidden()
-    await expect(loc(".current .xterm-rows")).to_contain_text("主机指纹已变化")
-    assert known_hosts.read_bytes() == original and attempts == len(logins)
+    await expect(loc(".current .xterm-rows")).to_contain_text("密钥已撤销")
+    assert known_hosts.read_bytes() == revoked and attempts == len(logins)
     await dismiss()
     known_hosts.write_bytes(b"")
     await loc(".profile-main").first.click()
@@ -113,7 +146,7 @@ async def check_trust(page, known_hosts, hostkey, port, logins, identity, client
     await dismiss()
     clientkey.write_private_key(identity)
     print(
-        "PASS: host fingerprint, cancel, trust and sign in, pinned reconnect, changed key blocked, key login"
+        "PASS: host fingerprint, cancel, trust and sign in, pinned reconnect, changed key re-pair, concurrent edit blocked, revocation blocked, key login"
     )
 
 
@@ -344,6 +377,36 @@ async def scenario(page, remote, errors):
     await page.reload(timeout=20000)
     await expect(loc("#local-shells button").first).to_be_visible()
     await expect(loc("#workspace-restore")).to_be_hidden()
+    await loc("#launch-local").click()
+    await loc(".tab-close").first.click()
+    await loc("#app-prompt-check").check()
+    await page.keyboard.press("Escape")
+    await expect(loc(".tab")).to_have_count(1)
+    await loc(".tab-close").first.click()
+    await expect(loc("#app-prompt-check")).not_to_be_checked()
+    await loc("#app-prompt-check").check()
+    await loc("#app-prompt-action").click()
+    await expect(loc(".tab")).to_have_count(0)
+    await page.reload(timeout=20000)
+    await loc("#launch-local").click()
+    await expect(loc("#command-line")).to_be_enabled()
+    await page.evaluate("void window.__liteRequestWindowClose()")
+    await expect(loc("#app-prompt")).to_be_visible()
+    await expect(loc("#app-prompt-check")).to_be_hidden()
+    await loc("#app-prompt-cancel").click()
+    await loc(".tab-close").first.click()
+    await expect(loc(".tab")).to_have_count(0)
+    await loc("#settings-open").click()
+    pref = loc('#settings-form [name="confirm_tab_close"]')
+    await expect(pref).not_to_be_checked()
+    await pref.check()
+    await loc('#settings-form [value="save"]').click()
+    await loc("#launch-local").click()
+    await loc(".tab-close").first.click()
+    await expect(loc("#app-prompt-check")).to_be_visible()
+    await loc("#app-prompt-action").click()
+    await expect(loc(".tab")).to_have_count(0)
+    print("PASS: close preference, Escape, persistence, window close, reset")
     assert not errors, errors
     print(
         "PASS: local PTY, SSH, split panes, find, palette, paste, SFTP queue, download, focus, tabs, workspace restore"
@@ -403,11 +466,12 @@ async def run(root):
         sftp_factory=lambda ch: asyncssh.SFTPServer(ch, chroot=str(remote)),
     ) as ssh:
         port = ssh.get_port()
-        known_hosts = root / "known_hosts"
+        known_hosts = root / ".ssh" / "known_hosts"
+        known_hosts.parent.mkdir()
         known_hosts.write_bytes(b"")
         cfg = root / "ssh_config"
         cfg.write_text(
-            f"UserKnownHostsFile {root}/known_hosts\nStrictHostKeyChecking ask\nIdentitiesOnly yes\n"
+            f"UserKnownHostsFile {known_hosts}\nStrictHostKeyChecking ask\nIdentitiesOnly yes\n"
         )
         env = dict(
             os.environ,

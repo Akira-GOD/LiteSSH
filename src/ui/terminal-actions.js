@@ -2,7 +2,7 @@ const $ = (selector) => document.querySelector(selector);
 
 // One dialog at a time. Tabs that can't present their request yet will see
 // it on the next output poll. Never resolve a challenge against current().
-export function createSshPrompt({ api, note, copyText }) {
+export function createSshPrompt({ api, note, copyText, restart }) {
   const dialog = $("#ssh-question"),
     field = $("#ssh-answer");
   let shown = null;
@@ -36,13 +36,22 @@ export function createSshPrompt({ api, note, copyText }) {
     }
     const accept = dialog.returnValue === "accept";
     const data = { id, accept };
+    if (entry.replace) {
+      tab.repairing = true;
+      data.rows = tab.term.rows;
+      data.cols = tab.term.cols;
+    }
     if (accept && !trust) data.value = field.value;
     field.value = "";
     tab.handled = id;
     try {
       const pending = api("/api/session/" + tab.id + "/answer", { data });
       delete data.value;
-      await pending;
+      const response = await pending;
+      if (entry.replace && accept) {
+        restart(tab, response);
+        return;
+      }
       if (!accept) {
         tab.declined = true;
         note("已取消连接");
@@ -53,6 +62,7 @@ export function createSshPrompt({ api, note, copyText }) {
       tab.handled = null;
       note(e.message, true);
     } finally {
+      tab.repairing = false;
       release();
     }
   };
@@ -69,11 +79,16 @@ export function createSshPrompt({ api, note, copyText }) {
         release();
         return;
       }
-      const trust = result.kind === "host";
+      entry.replace = result.kind === "replace";
+      const trust = entry.replace || result.kind === "host";
+      $("#ssh-old").hidden = !entry.replace;
+      $("#ssh-previous").textContent = result.previous || "";
       entry.trust = trust;
-      $("#ssh-title").textContent = trust ? "信任此 SSH 主机？" : "SSH 身份验证";
+      $("#ssh-title").textContent = entry.replace ? "主机指纹已变化" : trust ? "信任此 SSH 主机？" : "SSH 身份验证";
       $("#ssh-destination").textContent = result.destination;
-      $("#ssh-message").textContent = trust
+      $("#ssh-message").textContent = entry.replace
+        ? "可能是系统重装，也可能是有人冒充服务器。请通过可信控制台核对新指纹。确认后将备份 known_hosts，仅替换此地址和端口的旧记录并重连。"
+        : trust
         ? "请与服务器管理员或可信控制台提供的指纹核对。确认后将保存主机密钥，并在当前标签继续登录。"
         : result.message;
       $("#ssh-host-details").hidden = !trust;
@@ -85,12 +100,12 @@ export function createSshPrompt({ api, note, copyText }) {
         result.destination.endsWith("@" + name) ||
         result.destination.endsWith("@" + name.replace(/^\[([^\]]+)\]:/, "$1:"));
       addressLabel.textContent = name;
-      $("#ssh-algorithm").textContent = result.algorithm || "";
+      $("#ssh-algorithm").textContent = (entry.replace ? "新指纹 · " : "") + (result.algorithm || "");
       $("#ssh-fingerprint").textContent = result.fingerprint || "";
       $("#ssh-input-row").hidden = trust;
       field.disabled = trust;
       field.value = "";
-      $("#ssh-accept").textContent = trust ? "信任并连接" : "继续登录";
+      $("#ssh-accept").textContent = entry.replace ? "信任并重新连接" : trust ? "信任并连接" : "继续登录";
       dialog.returnValue = "cancel";
       dialog.showModal();
       (trust ? $("#ssh-decline") : field).focus();

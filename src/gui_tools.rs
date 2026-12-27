@@ -636,6 +636,7 @@ pub struct UiPrefs {
     pub theme: String,
     pub font: u16,
     pub blink: bool,
+    pub confirm_tab_close: bool,
     pub scrollback: u16,
     pub layout: String,
     workspace: Option<Workspace>,
@@ -646,6 +647,7 @@ impl Default for UiPrefs {
             theme: "dark".into(),
             font: 14,
             blink: true,
+            confirm_tab_close: true,
             scrollback: 3500,
             layout: "single".into(),
             workspace: None,
@@ -784,4 +786,17 @@ fn workspace_contains_only_profile_and_shell_references() {
     plan["tabs"][1]["name"] = json!("cmd");
     plan["tabs"][0]["password"] = json!("unexpected");
     assert!(!valid(&plan));
+}
+
+#[test]
+fn tab_close_confirmation_defaults_on_and_can_be_restored() {
+    let mut prefs: UiPrefs = serde_json::from_value(json!({"theme":"light"})).unwrap();
+    assert!(prefs.confirm_tab_close);
+    for enabled in [false, true] {
+        prefs.confirm_tab_close = enabled;
+        let saved = serde_json::to_vec(&prefs).unwrap();
+        prefs = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(prefs.confirm_tab_close, enabled);
+        assert_eq!(prefs.theme, "light");
+    }
 }

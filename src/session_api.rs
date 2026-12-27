@@ -153,13 +153,13 @@ pub(super) fn dispatch(app: &App, req: &mut Request, rest: &str, is_post: bool) 
             ))
         }
         (false, "question") | (true, "answer") => {
+            if sess.out.lock().unwrap().closed {
+                return host_repair::request(app, &sess, id, req, is_post);
+            }
             let bridge = sess
                 .prompt
                 .as_ref()
                 .ok_or_else(|| err("本地终端不提供 SSH 验证"))?;
-            if sess.out.lock().unwrap().closed {
-                return Err(err("连接已关闭"));
-            }
             if is_post {
                 bridge.answer(req)?;
                 return Ok(ok());

@@ -5,7 +5,7 @@ const $ = s => document.querySelector(s);
 const token=location.hash.slice(1)||sessionStorage.getItem("litessh-token");
 if(location.hash && token){sessionStorage.setItem("litessh-token",token); history.replaceState(null,"","/");}
 const E=new TextEncoder();
-let ui={theme:"dark",font:14,blink:true,scrollback:3500,layout:"single"},meta={};
+let ui={theme:"dark",font:14,blink:true,confirm_tab_close:true,scrollback:3500,layout:"single"},meta={};
 let selecting=false, statusLogs=[], selected=new Set(), folded=new Set();
 const defaultPrefs={group:"",favorite:false,timeout:10,encoding:"utf-8",auth:"auto"};
 function prefs(name){return {...defaultPrefs,...meta[name]};}
@@ -52,12 +52,19 @@ function note(s,err=false){const n=$("#note");n.textContent=s;n.title=s;n.classL
 const appPrompt = $("#app-prompt");
 const promptInput = $("#app-prompt-input"), promptCopy = $("#app-prompt-copy");
 const promptCancel = $("#app-prompt-cancel"), promptAction = $("#app-prompt-action");
+const promptOption = $("#app-prompt-option"), promptCheck = $("#app-prompt-check");
 let finishPrompt = null;
 let promptReturnFocus = null;
 appPrompt.addEventListener("close", () => {
   if (!finishPrompt) return;
   const accept = appPrompt.returnValue === "accept";
-  const answer = accept ? (appPrompt.dataset.mode === "input" ? promptInput.value : true) : null;
+  let answer = null;
+  if (accept) {
+    answer = appPrompt.dataset.mode === "input" ? promptInput.value : true;
+    if (!promptOption.hidden) answer = { checked: promptCheck.checked };
+  }
+  promptOption.hidden = true;
+  promptCheck.checked = false;
   const finish = finishPrompt;
   const oldFocus = promptReturnFocus;
   finishPrompt = promptReturnFocus = null;
@@ -76,7 +83,7 @@ promptInput.addEventListener("keydown", event => {
     appPrompt.close("accept");
   }
 });
-function showAppPrompt({title, description="", accept="确定", danger=false, field, initial="", publicKey}) {
+function showAppPrompt({title, description="", accept="确定", danger=false, field, initial="", publicKey, checkbox=""}) {
   // Do not stack multiple pending decisions or reuse text from another action.
   if (finishPrompt) return Promise.resolve(null);
   const display = typeof publicKey === "string";
@@ -91,6 +98,9 @@ function showAppPrompt({title, description="", accept="确定", danger=false, fi
   promptCopy.value = display ? publicKey : "";
   promptCancel.hidden = display;
   promptAction.textContent = accept;
+  promptOption.hidden = !checkbox;
+  promptCheck.checked = false;
+  $("#app-prompt-check-label").textContent = checkbox;
   appPrompt.dataset.mode = input ? "input" : display ? "copy" : "confirm";
   appPrompt.dataset.tone = danger ? "danger" : "normal";
   appPrompt.returnValue = "cancel";
@@ -135,7 +145,19 @@ const { renderFiles, listFiles, transfers, canGoUp, hideFileMenu, fileMenuShortc
 drawIcons();
 let shells = [];
 const terminalCopy=createTerminalCopy({copyText,current:()=>active,note});
-const sshPrompt=createSshPrompt({api,note,copyText});
+const sshPrompt=createSshPrompt({api,note,copyText,restart(s,response){
+  if(s.destroyed||closing){
+    api("/api/session/"+response.id+"/close",{data:{}}).catch(()=>{});
+    return;
+  }
+  Object.assign(s,{id:response.id,cursor:0,closed:false,failed:false,declined:false,problem:null,question:null,handled:null,auth:false});
+  s.encoding=response.encoding||"utf-8";
+  s.decoder=s.encoding==="utf-8"?null:new TextDecoder(s.encoding);
+  s.term.writeln("\r\n[已备份旧记录并更新指纹，正在重新连接…]");
+  addLog(s,"主机重新配对，正在重连");
+  refreshWorkspace();
+  poll(s);
+}});
 const palette = createPalette();
 const finder = createSearch();
 const safePaste = createPasteGuard(() => active, note);
@@ -848,11 +870,14 @@ async function openTab(p,forward={},custom=null){
 }
 async function poll(s){
   if(s.destroyed||s.closed||closing)return;
+  const sid=s.id;
+  if(s.repairing)return setTimeout(()=>{if(s.id===sid)poll(s);},100);
   try{
-    const r=await request("/api/session/"+s.id+"/out?from="+s.cursor);
-    s.cursor=Number(r.headers.get("X-Lite-Next"))||s.cursor;
+    const r=await request("/api/session/"+sid+"/out?from="+s.cursor);
     const bytes=new Uint8Array(await r.arrayBuffer());
-    if(s.destroyed)return;
+    if(s.destroyed||s.id!==sid)return;
+    if(s.repairing)return setTimeout(()=>{if(s.id===sid)poll(s);},100);
+    s.cursor=Number(r.headers.get("X-Lite-Next"))||s.cursor;
     sshPrompt(s,r.headers.get("X-Lite-Question"));
     if(bytes.length)s.term.write(s.decoder?s.decoder.decode(bytes,{stream:true}):bytes);
     if(!s.auth&&r.headers.get("X-Lite-Authenticated")==="true"){
@@ -867,9 +892,9 @@ async function poll(s){
     const problem=r.headers.get("X-Lite-Problem");
     if(problem && problem!==s.problem && !s.declined){
       s.problem=problem;s.failed=problem!=="unsaved";
-      const desc={auth:"SSH 认证失败",hostkey:"主机指纹验证失败",changed:"主机指纹已变化或密钥已撤销。已停止连接，请联系管理员核实。",unsaved:"主机密钥未能写入 known_hosts，请检查文件权限。",refused:"连接被拒绝",timeout:"连接超时",dns:"无法解析主机",agent:"尝试了过多的身份", "key-permission":"本机私钥权限不符合要求","forward-bind":"无法绑定监听端口，可能已被占用","forward-remote":"服务器没有接受远程转发"}[problem]||"连接失败";
+      const desc={auth:"SSH 认证失败",hostkey:"主机指纹验证失败",changed:"主机指纹已变化。未重新配对，请核实主机和 known_hosts 记录。",revoked:"主机密钥已撤销，禁止重新配对。请联系管理员。",unsaved:"主机密钥未能写入 known_hosts，请检查文件权限。",refused:"连接被拒绝",timeout:"连接超时",dns:"无法解析主机",agent:"尝试了过多的身份", "key-permission":"本机私钥权限不符合要求","forward-bind":"无法绑定监听端口，可能已被占用","forward-remote":"服务器没有接受远程转发"}[problem]||"连接失败";
       addLog(s,desc,true);
-      if(s.tunnel||["changed","unsaved","hostkey"].includes(problem)){s.term.writeln("\r\n["+desc+"]");note(desc,true);}
+      if(s.tunnel||["changed","revoked","unsaved","hostkey"].includes(problem)){s.term.writeln("\r\n["+desc+"]");note(desc,true);}
       else note(desc+"；可用「密钥诊断」查看详细输出",true);
       refreshWorkspace();
     }
@@ -891,13 +916,33 @@ async function poll(s){
       if(s===active){renderFiles(null);renderStats(null);}
       return;
     }
-    setTimeout(()=>poll(s),s.element.hidden?260:48);
+    setTimeout(()=>{if(s.id===sid)poll(s);},s.element.hidden?260:48);
   }catch(e){
+    if(sid!==s.id)return;
+    if(s.repairing)return setTimeout(()=>{if(s.id===sid)poll(s);},100);
     if(!s.destroyed&&!closing){s.closed=true;s.failed=true;sshPrompt(s,null);transfers.detach(s);addLog(s,"终端通道断开",true);s.term.writeln("\r\n["+e.message+"]");refreshWorkspace();if(s===active){renderFiles(null);renderStats(null);note(e.message,true);}}
   }
 }
-async function requestClose(s){
-  if(!s.closed&&!await showAppPrompt({title:"断开并关闭标签？",description:"将关闭「"+s.name+"」并结束此会话。",accept:"断开",danger:true}))return;
+async function requestClose(s) {
+  if (s.destroyed) return;
+  if (!s.closed && ui.confirm_tab_close !== false) {
+    const choice = await showAppPrompt({
+      title: "断开并关闭标签？",
+      description: "将关闭「" + (s.nickname || s.name) + "」并结束此会话。",
+      accept: "断开并关闭",
+      danger: true,
+      checkbox: "不再提示",
+    });
+    if (!choice || s.destroyed) return;
+    if (choice.checked) {
+      try {
+        await saveUi({ confirm_tab_close: false });
+        note("已关闭单个标签的确认提示，可在设置中恢复。");
+      } catch {
+        note("未能保存偏好，下次关闭标签时仍会提示。", true);
+      }
+    }
+  }
   close(s);
 }
 function close(s){
@@ -1313,12 +1358,13 @@ $("#settings-open").onclick=()=>{
   const f=$("#settings-form");
   for(const k of ["theme","font","scrollback"])f.elements[k].value=ui[k];
   f.elements.blink.checked=ui.blink;
+  f.elements.confirm_tab_close.checked=ui.confirm_tab_close!==false;
   $("#settings-dialog").showModal();
 };
 $("#settings-form").addEventListener("submit",async e=>{
   if(e.submitter?.value!=="save")return;
   e.preventDefault();const f=e.target.elements;
-  try{await saveUi({theme:f.theme.value,font:+f.font.value,scrollback:+f.scrollback.value,blink:f.blink.checked});$("#settings-dialog").close();note("显示设置已保存。");}
+  try{await saveUi({theme:f.theme.value,font:+f.font.value,scrollback:+f.scrollback.value,blink:f.blink.checked,confirm_tab_close:f.confirm_tab_close.checked});$("#settings-dialog").close();note("终端设置已保存。");}
   catch(x){note(x.message,true);}
 });
 $("#log-filter").onchange=renderLog;

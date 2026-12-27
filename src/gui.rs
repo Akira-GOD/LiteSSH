@@ -9,6 +9,8 @@ pub(super) fn forget_password(name: &str) -> Res<()> {
 pub(super) fn reconcile_password(name: &str, p: &Profile) -> Res<()> {
     credential_vault::invalidate_changed(name, p)
 }
+#[path = "host_repair.rs"]
+mod host_repair;
 #[path = "session_api.rs"]
 mod session_api;
 #[path = "sftp.rs"]
@@ -78,6 +80,7 @@ impl Session {
 }
 #[derive(Default)]
 struct AuthInfo {
+    offer: Option<host_repair::Offer>,
     connected: bool,
     pending_log: bool,
     problem: &'static str,
@@ -96,8 +99,9 @@ fn auth_details(log: &str, state: &mut AuthInfo) {
         state.connected = true;
     }
     for (pattern, code) in [
+        ("REVOKED HOST KEY", "revoked"),
+        ("has been revoked", "revoked"),
         ("REMOTE HOST IDENTIFICATION HAS CHANGED", "changed"),
-        ("REVOKED HOST KEY", "changed"),
         (
             "Failed to add the host to the list of known hosts",
             "unsaved",
@@ -288,6 +292,10 @@ fn new_session(
             );
         }
         Some(AuthProbe {
+            retry: forward.is_none().then(|| PanelTarget {
+                profile: p.clone(),
+                password: password.clone(),
+            }),
             log,
             marker: marker.into_bytes(),
             remote_port,
@@ -370,6 +378,7 @@ fn new_session(
     result
 }
 struct AuthProbe {
+    retry: Option<PanelTarget>,
     log: Option<PathBuf>,
     marker: Vec<u8>,
     remote_port: Option<u16>,
@@ -493,6 +502,7 @@ fn pty_command(
     let alive = panel_active.clone();
     let mut marker = MarkerFilter::default();
     if let Some(AuthProbe {
+        mut retry,
         log: Some(log),
         marker: marker_bytes,
         remote_port,
@@ -515,6 +525,17 @@ fn pty_command(
                         let data = String::from_utf8_lossy(&buf);
                         let mut info = a.lock().unwrap();
                         auth_details(&data, &mut info);
+                        if closed && !info.connected && info.problem == "changed" {
+                            info.offer = retry
+                                .take()
+                                .and_then(|target| host_repair::Offer::from_log(target, &data));
+                            if info.offer.is_some() {
+                                host_repair::expire(&a);
+                            }
+                        }
+                        if info.connected {
+                            retry.take();
+                        }
                         if let Some(port) = remote_port {
                             info.connected = remote_forward_ready(&data, port);
                         } else if is_forward {
@@ -617,11 +638,15 @@ fn term_output(s: &Session, cursor: u64) -> Http {
     let auth = s.auth.lock().unwrap();
     r.extra
         .push(("X-Lite-Authenticated", auth.connected.to_string()));
-    r.extra.push(("X-Lite-Problem", auth.problem.into()));
+    if let Some(offer) = &auth.offer {
+        r.extra.push(("X-Lite-Question", offer.id.clone()));
+    } else if auth.problem != "changed" || !auth.pending_log {
+        r.extra.push(("X-Lite-Problem", auth.problem.into()));
+    }
 
     r.extra.push((
         "X-Lite-Closed",
-        (x.closed && !auth.pending_log && next == x.end).to_string(),
+        (x.closed && !auth.pending_log && auth.offer.is_none() && next == x.end).to_string(),
     ));
     r
 }
